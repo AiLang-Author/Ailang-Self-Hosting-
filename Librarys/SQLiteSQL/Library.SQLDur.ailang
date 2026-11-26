@@ -1,0 +1,1947 @@
+// Library.SQLDur.ailang — SQLite file attach, commit, and statement undo.
+// A kill during publish leaves the previous file: the image is written to
+// path.building, fsynced, then renamed. No file and no BEGIN is a no-op,
+// so the in-memory sqllogictest path does not snapshot.
+// INTEGER PRIMARY KEY is the btree key, serial 0 in the record. A UNIQUE
+// column or a primary key that is not that rowid alias is written as
+// sqlite_autoindex_N with NULL sql. A CREATE INDEX keeps its own name
+// and SQL text. idxlist also holds triggers, so a save emits a row only
+// when the entry is the index object in SQLS.idxs. An automatic index
+// row has NULL sql and is not executed on load. A trigger is loaded by
+// running its SQL and saved with that text and rootpage 0. Page 1
+// becomes an interior node when the schema does not fit
+// under the 100-byte header. Statement undo snapshots every table the
+// statement writes, including tables a trigger writes.
+// Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering. SCSL.
+
+LibraryImport.Arena
+LibraryImport.Array
+LibraryImport.Hash
+LibraryImport.SQLiteSQL.SQLFile
+LibraryImport.SQLiteSQL.SQLDelta
+
+Function.SQL.CopyArray {
+    Input: a: Address
+    Output: Address
+    Body: {
+        IfCondition EqualTo(a, 0) ThenBlock: { ReturnValue(Array.Create(1)) }
+        n = Array.Size(a)
+        cap = n
+        IfCondition LessThan(cap, 1) ThenBlock: { cap = 1 }
+        b = Array.Create(cap)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            v = Array.Get(a, i)
+            Array.Push(b, v)
+            i = Add(i, 1)
+        }
+        ReturnValue(b)
+    }
+}
+
+Function.SQL.CopyHash {
+    Input: h: Address
+    Output: Address
+    Body: {
+        n = Hash.New()
+        IfCondition EqualTo(h, 0) ThenBlock: { ReturnValue(n) }
+        ks = Hash.Keys(h)
+        i = 0
+        nk = Array.Size(ks)
+        WhileLoop LessThan(i, nk) {
+            k = Array.Get(ks, i)
+            val = Hash.Get(h, k)
+            Hash.Set(n, k, val)
+            i = Add(i, 1)
+        }
+        ReturnValue(n)
+    }
+}
+
+Function.SQL.CloneTab {
+    Input: src: Address
+    Output: Address
+    Body: {
+        t = Allocate(88)
+        MemorySet(t, 0, 88)
+        MemoryCopy(t, src, 88)
+        ra = SQL.TabRows(src)
+        ia = SQL.TabRowids(src)
+        ka = SQL.TabKeys(src)
+        rows = SQL.CopyArray(ra)
+        ids = SQL.CopyArray(ia)
+        keys = SQL.CopyArray(ka)
+        meta = SQL.CopyArray(RDMEM_64(src, 40))
+        checks = SQL.CopyArray(RDMEM_64(src, 80))
+        WRMEM_64(t, 24, rows)
+        WRMEM_64(t, 32, ids)
+        WRMEM_64(t, 40, meta)
+        WRMEM_64(t, 56, keys)
+        WRMEM_64(t, 80, checks)
+        ReturnValue(t)
+    }
+}
+
+Function.SQL.SnapTake {
+    Body: {
+        h = Hash.New()
+        ks = Hash.Keys(SQLS.tabs)
+        i = 0
+        nk = Array.Size(ks)
+        WhileLoop LessThan(i, nk) {
+            k = Array.Get(ks, i)
+            tab = Hash.Get(SQLS.tabs, k)
+            cl = SQL.CloneTab(tab)
+            Hash.Set(h, k, cl)
+            i = Add(i, 1)
+        }
+        SQLS.snap = h
+        SQLS.snapidx = SQL.CopyHash(SQLS.idxs)
+        SQLS.snapview = SQL.CopyHash(SQLS.views)
+        SQLS.snaptrig = SQL.CopyHash(SQLS.trigs)
+        SQLS.snaplist = SQL.CopyArray(SQLS.idxlist)
+    }
+}
+
+Function.SQL.SnapRestore {
+    Body: {
+        SQL.IxReset()
+        SQL.FreeUndo()
+        IfCondition NotEqual(SQLS.snap, 0) ThenBlock: {
+            SQLS.tabs = SQLS.snap
+            SQLS.idxs = SQLS.snapidx
+            SQLS.views = SQLS.snapview
+            SQLS.trigs = SQLS.snaptrig
+            SQLS.idxlist = SQLS.snaplist
+        }
+        SQLS.snap = 0
+        SQLS.txn = 0
+        SQLS.utbl = 0
+        SQLS.ulist = 0
+        SQLS.chg = 0
+        SQLS.atbl = 0
+        SQLD.LogClear()
+        SQLD.TempSync()
+    }
+}
+
+Function.SQL.StmtSave {
+    Input: tbl: Address
+    Body: {
+        IfCondition EqualTo(SQLS.infire, 0) ThenBlock: {
+            SQLS.keeppart = 0
+            SQLS.stmtck = 0
+        }
+        // Every statement gets statement-level undo, in memory as well: a
+        // failed multi-row statement must leave no rows behind.
+        idle = 0
+        IfCondition EqualTo(idle, 1) ThenBlock: {
+            SQL.FreeUndo()
+            SQLS.utbl = 0
+            SQLS.ulist = 0
+        } ElseBlock: {
+            IfCondition EqualTo(SQLS.ulist, 0) ThenBlock: {
+                SQLS.ulist = Array.Create(4)
+            }
+            seen = 0
+            i = 0
+            n = Array.Size(SQLS.ulist)
+            WhileLoop LessThan(i, n) {
+                rec = Array.Get(SQLS.ulist, i)
+                IfCondition EqualTo(RDMEM_64(rec), tbl) ThenBlock: { seen = 1 }
+                i = Add(i, 1)
+            }
+            // Copy on write: remember the live arrays and their length. A
+            // statement that only appends is undone by truncating them;
+            // SQL.StmtCow copies before anything changes them in place.
+            IfCondition EqualTo(seen, 0) ThenBlock: {
+                ra = SQL.TabRows(tbl)
+                ia = SQL.TabRowids(tbl)
+                rec2 = Allocate(48)
+                MemorySet(rec2, 0, 48)
+                WRMEM_64(rec2, tbl)
+                WRMEM_64(rec2, 8, ra)
+                WRMEM_64(rec2, 16, ia)
+                WRMEM_64(rec2, 24, Array.Size(ra))
+                WRMEM_64(rec2, 32, 0)
+                Array.Push(SQLS.ulist, rec2)
+                SQLS.utbl = tbl
+            }
+        }
+    }
+}
+
+// Statement-level undo, with SQLite's exceptions (sqlite3 3.46 behaviour):
+// - OR FAIL: a constraint failure keeps the rows already written, also in
+//   autocommit (SQLS.savepart makes AfterStmt still save them).
+// - OR ROLLBACK: a constraint failure inside a transaction rolls back the
+//   whole transaction.
+// - A statement with no statement journal (SQLS.keeppart, see SQL.NoAbort)
+//   keeps its earlier rows on a datatype mismatch inside a transaction.
+// Flags belong to the top-level statement; statements run by triggers undo
+// normally.
+// Row i of tbl is about to be replaced in place: log its old row and rowid
+// (cheaper than copying the table when a statement updates a few rows).
+Function.SQL.StmtSet {
+    Input: tbl: Address
+    Input: i: Integer
+    Body: {
+        IfCondition EqualTo(SQLS.ulist, 0) ThenBlock: { ReturnValue(0) }
+        k = 0
+        WhileLoop LessThan(k, Array.Size(SQLS.ulist)) {
+            rec = Array.Get(SQLS.ulist, k)
+            IfCondition And(EqualTo(RDMEM_64(rec), tbl), EqualTo(RDMEM_64(rec, 32), 0)) ThenBlock: {
+                IfCondition GreaterEqual(i, RDMEM_64(rec, 24)) ThenBlock: { ReturnValue(0) }
+                sl = RDMEM_64(rec, 40)
+                IfCondition EqualTo(sl, 0) ThenBlock: {
+                    sl = Array.Create(4)
+                    WRMEM_64(rec, 40, sl)
+                }
+                rows = SQL.TabRows(tbl)
+                ids = SQL.TabRowids(tbl)
+                e = Allocate(40)
+                WRMEM_64(e, rows)
+                WRMEM_64(e, 8, ids)
+                WRMEM_64(e, 16, i)
+                WRMEM_64(e, 24, Array.Get(rows, i))
+                WRMEM_64(e, 32, Array.Get(ids, i))
+                Array.Push(sl, e)
+                // many slots: a copy is cheaper from here on
+                IfCondition GreaterThan(Array.Size(sl), Divide(RDMEM_64(rec, 24), 4)) ThenBlock: { SQL.StmtCow(tbl) }
+            }
+            k = Add(k, 1)
+        }
+    }
+}
+
+// The rows of tbl are about to change in place: give its statement-undo
+// record its own copy of the arrays as they were when the statement began.
+Function.SQL.StmtCow {
+    Input: tbl: Address
+    Body: {
+        IfCondition EqualTo(SQLS.ulist, 0) ThenBlock: { ReturnValue(0) }
+        i = 0
+        n = Array.Size(SQLS.ulist)
+        WhileLoop LessThan(i, n) {
+            rec = Array.Get(SQLS.ulist, i)
+            IfCondition And(EqualTo(RDMEM_64(rec), tbl), EqualTo(RDMEM_64(rec, 32), 0)) ThenBlock: {
+                sz = RDMEM_64(rec, 24)
+                ra = RDMEM_64(rec, 8)
+                ia = RDMEM_64(rec, 16)
+                nr = Array.Create(Add(sz, 1))
+                ni = Array.Create(Add(sz, 1))
+                k = 0
+                WhileLoop LessThan(k, sz) {
+                    Array.Push(nr, Array.Get(ra, k))
+                    Array.Push(ni, Array.Get(ia, k))
+                    k = Add(k, 1)
+                }
+                // slots already changed in place go back to their old values
+                sl = RDMEM_64(rec, 40)
+                IfCondition NotEqual(sl, 0) ThenBlock: {
+                    q = Subtract(Array.Size(sl), 1)
+                    WhileLoop GreaterEqual(q, 0) {
+                        e = Array.Get(sl, q)
+                        IfCondition And(EqualTo(RDMEM_64(e), ra), LessThan(RDMEM_64(e, 16), sz)) ThenBlock: {
+                            Array.Set(nr, RDMEM_64(e, 16), RDMEM_64(e, 24))
+                            Array.Set(ni, RDMEM_64(e, 16), RDMEM_64(e, 32))
+                        }
+                        q = Subtract(q, 1)
+                    }
+                    WRMEM_64(rec, 40, 0)
+                }
+                WRMEM_64(rec, 8, nr)
+                WRMEM_64(rec, 16, ni)
+                WRMEM_64(rec, 32, 1)
+            }
+            i = Add(i, 1)
+        }
+    }
+}
+
+Function.SQL.StmtUndo {
+    Body: {
+        IfCondition EqualTo(SQLS.infire, 0) ThenBlock: {
+            kp = SQLS.keeppart
+            ck = SQLS.stmtck
+            SQLS.keeppart = 0
+            SQLS.stmtck = 0
+            cons = 0
+            IfCondition EqualTo(SQL.EqStr(SQLS.errmsg, "constraint"), 1) ThenBlock: { cons = 1 }
+            IfCondition EqualTo(SQL.EqStr(SQLS.errmsg, "not null"), 1) ThenBlock: { cons = 1 }
+            IfCondition And(EqualTo(ck, 3), EqualTo(cons, 1)) ThenBlock: {
+                SQL.StmtClear()
+                IfCondition EqualTo(SQLS.txn, 0) ThenBlock: { SQLS.savepart = 1 }
+                ReturnValue(0)
+            }
+            IfCondition And(EqualTo(ck, 4), And(EqualTo(cons, 1), NotEqual(SQLS.txn, 0))) ThenBlock: {
+                SQL.SnapRestore()
+                ReturnValue(0)
+            }
+            IfCondition And(EqualTo(kp, 1), NotEqual(SQLS.txn, 0)) ThenBlock: {
+                IfCondition EqualTo(SQL.EqStr(SQLS.errmsg, "datatype mismatch"), 1) ThenBlock: {
+                    SQL.StmtClear()
+                    ReturnValue(0)
+                }
+            }
+        }
+        IfCondition NotEqual(SQLS.ulist, 0) ThenBlock: {
+            SQL.IxReset()
+            i = 0
+            n = Array.Size(SQLS.ulist)
+            WhileLoop LessThan(i, n) {
+                rec = Array.Get(SQLS.ulist, i)
+                tbl = RDMEM_64(rec)
+                rows = RDMEM_64(rec, 8)
+                ids = RDMEM_64(rec, 16)
+                IfCondition EqualTo(RDMEM_64(rec, 32), 0) ThenBlock: {
+                    // put back the slots changed in place, newest first
+                    sl = RDMEM_64(rec, 40)
+                    IfCondition NotEqual(sl, 0) ThenBlock: {
+                        q = Subtract(Array.Size(sl), 1)
+                        WhileLoop GreaterEqual(q, 0) {
+                            e = Array.Get(sl, q)
+                            Array.Set(RDMEM_64(e), RDMEM_64(e, 16), RDMEM_64(e, 24))
+                            Array.Set(RDMEM_64(e, 8), RDMEM_64(e, 16), RDMEM_64(e, 32))
+                            q = Subtract(q, 1)
+                        }
+                    }
+                    WRMEM_64(rows, 16, RDMEM_64(rec, 24))
+                    WRMEM_64(ids, 16, RDMEM_64(rec, 24))
+                }
+                WRMEM_64(tbl, 24, rows)
+                WRMEM_64(tbl, 32, ids)
+                i = Add(i, 1)
+            }
+        }
+        SQLS.ulist = 0
+        SQLS.utbl = 0
+    }
+}
+
+Function.SQL.StmtClear {
+    Body: {
+        IfCondition EqualTo(SQLS.infire, 0) ThenBlock: {
+            SQLS.keeppart = 0
+            SQLS.stmtck = 0
+        }
+        SQL.FreeUndo()
+        SQLS.utbl = 0
+        SQLS.ulist = 0
+    }
+}
+
+Function.SQL.SkipTxn {
+    Body: {
+        moving = 1
+        WhileLoop EqualTo(moving, 1) {
+            IfCondition NotEqual(SQLS.tok, SQLT.IDENT) ThenBlock: {
+                moving = 0
+            } ElseBlock: {
+                hit = 0
+                w = SQLS.ttext
+                IfCondition EqualTo(SQL.EqStr(w, "transaction"), 1) ThenBlock: { hit = 1 }
+                IfCondition EqualTo(SQL.EqStr(w, "deferred"), 1) ThenBlock: { hit = 1 }
+                IfCondition EqualTo(SQL.EqStr(w, "immediate"), 1) ThenBlock: { hit = 1 }
+                IfCondition EqualTo(SQL.EqStr(w, "exclusive"), 1) ThenBlock: { hit = 1 }
+                IfCondition EqualTo(hit, 0) ThenBlock: {
+                    moving = 0
+                } ElseBlock: {
+                    SQL.LexNext()
+                }
+            }
+        }
+    }
+}
+
+Function.SQL.DoBegin {
+    Output: Integer
+    Body: {
+        IfCondition NotEqual(SQLS.txn, 0) ThenBlock: {
+            SQL.Fail("cannot start a transaction within a transaction")
+            ReturnValue(0)
+        }
+        SQL.LexNext()
+        SQL.SkipTxn()
+        SQL.SnapTake()
+        SQLS.txn = 1
+        SQLW.tused = 0
+        SQL.Accept(SQLT.SEMI)
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.DoCommit {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLS.txn, 0) ThenBlock: {
+            SQL.Fail("cannot commit - no transaction is active")
+            ReturnValue(0)
+        }
+        SQL.LexNext()
+        SQL.SkipTxn()
+        IfCondition NotEqual(SQLS.dbpath, 0) ThenBlock: {
+            ok = SQL.SaveDB()
+            IfCondition EqualTo(ok, 0) ThenBlock: {
+                // Busy: like SQLite, the transaction stays open for a retry.
+                IfCondition NotEqual(SQLL.busy, 0) ThenBlock: {
+                    SQL.Fail("database is locked")
+                    ReturnValue(0)
+                }
+                SQL.SnapRestore()
+                SQL.Fail("io")
+                ReturnValue(0)
+            }
+        }
+        SQL.FreeUndo()
+        SQLS.snap = 0
+        SQLS.txn = 0
+        SQLS.utbl = 0
+        SQLS.ulist = 0
+        SQL.Accept(SQLT.SEMI)
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.DoRollback {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLS.txn, 0) ThenBlock: {
+            SQL.Fail("cannot rollback - no transaction is active")
+            ReturnValue(0)
+        }
+        SQL.LexNext()
+        IfCondition EqualTo(SQLS.tok, SQLT.IDENT) ThenBlock: {
+            IfCondition EqualTo(SQL.EqStr(SQLS.ttext, "to"), 1) ThenBlock: {
+                SQL.Fail("savepoint")
+                ReturnValue(0)
+            }
+        }
+        SQL.SkipTxn()
+        SQL.SnapRestore()
+        SQL.Accept(SQLT.SEMI)
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.Mutating {
+    Input: n: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(n, 0) ThenBlock: { ReturnValue(0) }
+        k = SQL.Kind(n)
+        IfCondition EqualTo(k, SQLK.CTAB) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.CIDX) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.CVIEW) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.CTRIG) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.DROP) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.INSERT) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.UPDATE) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(k, SQLK.DELETE) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQL.AfterStmt {
+    Body: {
+        go = 1
+        IfCondition NotEqual(SQLS.loading, 0) ThenBlock: { go = 0 }
+        IfCondition NotEqual(SQLS.err, 0) ThenBlock: { go = 0 }
+        IfCondition EqualTo(go, 1) ThenBlock: {
+            live = SQL.Mutating(SQLS.cur)
+            IfCondition EqualTo(live, 0) ThenBlock: {
+                SQL.StmtClear()
+            } ElseBlock: {
+                hold = 0
+                IfCondition EqualTo(SQLS.dbpath, 0) ThenBlock: { hold = 1 }
+                IfCondition NotEqual(SQLS.txn, 0) ThenBlock: { hold = 1 }
+                IfCondition EqualTo(hold, 1) ThenBlock: {
+                    SQL.StmtClear()
+                } ElseBlock: {
+                    ok = SQL.SaveDB()
+                    IfCondition EqualTo(ok, 0) ThenBlock: {
+                        SQL.StmtUndo()
+                        IfCondition NotEqual(SQLL.busy, 0) ThenBlock: { SQL.Fail("database is locked") } ElseBlock: { SQL.Fail("io") }
+                    } ElseBlock: {
+                        SQL.StmtClear()
+                    }
+                }
+            }
+        }
+    }
+}
+
+Function.SQL.ClearCat {
+    Body: {
+        SQL.IxReset()
+        SQLS.tabs = Hash.New()
+        SQLS.idxs = Hash.New()
+        SQLS.views = Hash.New()
+        SQLS.trigs = Hash.New()
+        SQLS.idxlist = Array.Create(8)
+        SQLS.snap = 0
+        SQLS.snapidx = 0
+        SQLS.snapview = 0
+        SQLS.snaptrig = 0
+        SQLS.snaplist = 0
+        SQLS.utbl = 0
+        SQLS.urows = 0
+        SQLS.uids = 0
+        SQLS.ulist = 0
+        SQLS.txn = 0
+    }
+}
+
+Function.SQL.TypeWord {
+    Input: col: Address
+    Output: Address
+    Body: {
+        aff = SQL.ColAff(col)
+        IfCondition EqualTo(aff, SQLA.NONE) ThenBlock: { ReturnValue("") }
+        IfCondition EqualTo(aff, SQLA.INT) ThenBlock: {
+            flag = RDMEM_64(col, 24)
+            IfCondition EqualTo(flag, 1) ThenBlock: { ReturnValue("integer") }
+            ReturnValue("int")
+        }
+        IfCondition EqualTo(aff, SQLA.REAL) ThenBlock: { ReturnValue("real") }
+        IfCondition EqualTo(aff, SQLA.TEXT) ThenBlock: { ReturnValue("text") }
+        IfCondition EqualTo(aff, SQLA.NUM) ThenBlock: { ReturnValue("numeric") }
+        IfCondition EqualTo(aff, SQLA.BLOB) ThenBlock: { ReturnValue("blob") }
+        ReturnValue("")
+    }
+}
+
+Function.SQL.SchemaText {
+    Input: tbl: Address
+    Output: Address
+    Body: {
+        nm = RDMEM_64(tbl)
+        s = StringConcat("create table ", nm)
+        s = StringConcat(s, "(")
+        nc = SQL.ColCount(tbl)
+        ipk = SQL.TabIpk(tbl)
+        pks = ""
+        npk = 0
+        i = 0
+        WhileLoop LessThan(i, nc) {
+            IfCondition GreaterThan(i, 0) ThenBlock: {
+                s = StringConcat(s, ", ")
+            }
+            col = SQL.ColAt(tbl, i)
+            cn = SQL.ColName(col)
+            s = StringConcat(s, cn)
+            tw = SQL.TypeWord(col)
+            tlen = StringLength(tw)
+            IfCondition GreaterThan(tlen, 0) ThenBlock: {
+                s = StringConcat(s, " ")
+                s = StringConcat(s, tw)
+            }
+            bits = SQL.ColBits(col)
+            IfCondition EqualTo(i, ipk) ThenBlock: {
+                s = StringConcat(s, " primary key")
+            }
+            IfCondition NotEqual(BitwiseAnd(bits, 4), 0) ThenBlock: {
+                s = StringConcat(s, " not null")
+            }
+            IfCondition NotEqual(BitwiseAnd(bits, 2), 0) ThenBlock: {
+                s = StringConcat(s, " unique")
+            }
+            pkbit = BitwiseAnd(bits, 1)
+            IfCondition And(NotEqual(pkbit, 0), NotEqual(i, ipk)) ThenBlock: {
+                IfCondition GreaterThan(npk, 0) ThenBlock: {
+                    pks = StringConcat(pks, ", ")
+                }
+                pks = StringConcat(pks, cn)
+                npk = Add(npk, 1)
+            }
+            i = Add(i, 1)
+        }
+        IfCondition GreaterThan(npk, 0) ThenBlock: {
+            s = StringConcat(s, ", primary key(")
+            s = StringConcat(s, pks)
+            s = StringConcat(s, ")")
+        }
+        s = StringConcat(s, ")")
+        ReturnValue(s)
+    }
+}
+
+Function.SQL.AddText {
+    Input: s: Address
+    Body: {
+        IfCondition EqualTo(s, 0) ThenBlock: {
+            SQLF.AddNull()
+        } ElseBlock: {
+            n = StringLength(s)
+            SQLF.AddBytes(s, n, 1)
+        }
+    }
+}
+
+Function.SQL.AddVal {
+    Input: v: Address
+    Body: {
+        IfCondition EqualTo(SQL.IsNull(v), 1) ThenBlock: {
+            SQLF.AddNull()
+        } ElseBlock: {
+            t = SQL.VTag(v)
+            IfCondition EqualTo(t, SQLV.INT) ThenBlock: {
+                bits = SQL.VBits(v)
+                SQLF.AddInt(bits)
+            }
+            IfCondition EqualTo(t, SQLV.REAL) ThenBlock: {
+                bits2 = SQL.VBits(v)
+                SQLF.AddReal(bits2)
+            }
+            IfCondition EqualTo(t, SQLV.TEXT) ThenBlock: {
+                src = SQL.VTxt(v)
+                n = SQL.VBits(v)
+                SQLF.AddBytes(src, n, 1)
+            }
+            IfCondition EqualTo(t, SQLV.BLOB) ThenBlock: {
+                src2 = SQL.VTxt(v)
+                n2 = SQL.VBits(v)
+                SQLF.AddBytes(src2, n2, 0)
+            }
+        }
+    }
+}
+
+Function.SQL.EncodeRow {
+    Input: tbl: Address
+    Input: row: Address
+    Input: rid: Integer
+    Output: Address
+    Body: {
+        SQLF.BodyReset()
+        ipk = SQL.TabIpk(tbl)
+        nc = SQL.ColCount(tbl)
+        i = 0
+        WhileLoop LessThan(i, nc) {
+            col = SQL.ColAt(tbl, i)
+            virt = BitwiseAnd(SQL.ColBits(col), 16)
+            IfCondition EqualTo(virt, 0) ThenBlock: {
+                IfCondition EqualTo(i, ipk) ThenBlock: {
+                    SQLF.AddNull()
+                } ElseBlock: {
+                    v = Array.Get(row, i)
+                    SQL.AddVal(v)
+                }
+            }
+            i = Add(i, 1)
+        }
+        ok = SQLF.FinishRec()
+        IfCondition EqualTo(ok, 0) ThenBlock: { ReturnValue(0) }
+        pay = SQLF.pay
+        plen = SQLF.paylen
+        c = SQLF.Cell(rid, pay, plen)
+        ReturnValue(c)
+    }
+}
+
+Function.SQL.OrderRows {
+    Input: tbl: Address
+    Output: Address
+    Body: {
+        n = SQL.NRows(tbl)
+        cap = n
+        IfCondition LessThan(cap, 1) ThenBlock: { cap = 1 }
+        ord = Array.Create(cap)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            Array.Push(ord, i)
+            i = Add(i, 1)
+        }
+        i = 1
+        WhileLoop LessThan(i, n) {
+            j = i
+            WhileLoop GreaterThan(j, 0) {
+                prev = Subtract(j, 1)
+                a = Array.Get(ord, prev)
+                b = Array.Get(ord, j)
+                ra = SQL.RowidAt(tbl, a)
+                rb = SQL.RowidAt(tbl, b)
+                IfCondition LessEqual(ra, rb) ThenBlock: {
+                    j = 0
+                } ElseBlock: {
+                    Array.Set(ord, prev, b)
+                    Array.Set(ord, j, a)
+                    j = prev
+                }
+            }
+            i = Add(i, 1)
+        }
+        ReturnValue(ord)
+    }
+}
+
+Function.SQL.TableCells {
+    Input: tbl: Address
+    Output: Address
+    Body: {
+        ord = SQL.OrderRows(tbl)
+        cells = Array.Create(8)
+        i = 0
+        n = Array.Size(ord)
+        WhileLoop LessThan(i, n) {
+            ix = Array.Get(ord, i)
+            row = SQL.RowAt(tbl, ix)
+            rid = SQL.RowidAt(tbl, ix)
+            cell = SQL.EncodeRow(tbl, row, rid)
+            IfCondition EqualTo(cell, 0) ThenBlock: {
+                Array.Destroy(ord)
+                ReturnValue(cells)
+            }
+            Array.Push(cells, cell)
+            i = Add(i, 1)
+        }
+        Array.Destroy(ord)
+        ReturnValue(cells)
+    }
+}
+
+Function.SQL.CellNeed {
+    Input: plen: Integer
+    Input: rid: Integer
+    Output: Integer
+    Body: {
+        loc = SQLF.Local(plen)
+        pre = SQLF.VarLen(plen)
+        pre2 = SQLF.VarLen(rid)
+        pre = Add(pre, pre2)
+        ovb = 0
+        IfCondition LessThan(loc, plen) ThenBlock: { ovb = 4 }
+        cell = Add(Add(pre, loc), ovb)
+        ReturnValue(Add(cell, 2))
+    }
+}
+
+Function.SQL.Fits {
+    Input: cells: Address
+    Output: Integer
+    Body: {
+        n = Array.Size(cells)
+        IfCondition EqualTo(n, 0) ThenBlock: { ReturnValue(1) }
+        free = SQLF.LeafFree(1, 100)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            c = Array.Get(cells, i)
+            rid = RDMEM_64(c)
+            plen = RDMEM_64(c, 16)
+            need = SQL.CellNeed(plen, rid)
+            IfCondition LessThan(free, need) ThenBlock: { ReturnValue(0) }
+            free = Subtract(free, need)
+            i = Add(i, 1)
+        }
+        ReturnValue(1)
+    }
+}
+
+// Order-independent signature of (object name, root page). sqlite3 caches
+// root pages with the schema and rereads the schema only when the schema
+// cookie changes, so a commit that moves any root must bump the cookie.
+Function.SQL.RootMix {
+    Input: name: Address
+    Input: root: Integer
+    Output: Integer
+    Body: {
+        low = SQL.Lower(name)
+        h = 1469598103
+        i = 0
+        n = StringLength(low)
+        WhileLoop LessThan(i, n) {
+            h = BitwiseAnd(Multiply(BitwiseXor(h, RDMEM_8(low, i)), 16777619), 1152921504606846975)
+            i = Add(i, 1)
+        }
+        ReturnValue(BitwiseAnd(Add(Multiply(h, 1000003), root), 1152921504606846975))
+    }
+}
+
+// Skip blanks from i; returns the next non-blank offset.
+Function.SQL.SkipWs {
+    Input: t: Address
+    Input: i: Integer
+    Output: Integer
+    Body: {
+        n = StringLength(t)
+        WhileLoop LessThan(i, n) {
+            c = RDMEM_8(t, i)
+            IfCondition Or(EqualTo(c, 32), Or(EqualTo(c, 9), Or(EqualTo(c, 10), EqualTo(c, 13)))) ThenBlock: {
+                i = Add(i, 1)
+            } ElseBlock: {
+                ReturnValue(i)
+            }
+        }
+        ReturnValue(i)
+    }
+}
+
+// 1 when the word at i (case-insensitive, followed by a non-identifier
+// byte) is w; SQLS.wend gets the offset after it.
+Function.SQL.WordAt {
+    Input: t: Address
+    Input: i: Integer
+    Input: w: Address
+    Output: Integer
+    Body: {
+        n = StringLength(t)
+        k = StringLength(w)
+        IfCondition GreaterThan(Add(i, k), n) ThenBlock: { ReturnValue(0) }
+        j = 0
+        WhileLoop LessThan(j, k) {
+            c = RDMEM_8(t, Add(i, j))
+            IfCondition And(GreaterEqual(c, 65), LessEqual(c, 90)) ThenBlock: { c = Add(c, 32) }
+            IfCondition NotEqual(c, RDMEM_8(w, j)) ThenBlock: { ReturnValue(0) }
+            j = Add(j, 1)
+        }
+        IfCondition LessThan(Add(i, k), n) ThenBlock: {
+            c2 = RDMEM_8(t, Add(i, k))
+            IfCondition Or(And(GreaterEqual(c2, 97), LessEqual(c2, 122)), Or(And(GreaterEqual(c2, 65), LessEqual(c2, 90)), Or(And(GreaterEqual(c2, 48), LessEqual(c2, 57)), EqualTo(c2, 95)))) ThenBlock: { ReturnValue(0) }
+        }
+        SQLS.wend = Add(i, k)
+        ReturnValue(1)
+    }
+}
+
+// SQLite stores "CREATE TABLE " (INDEX, UNIQUE INDEX, VIEW, TRIGGER) plus
+// the original text from the object name on; TEMP and IF NOT EXISTS go.
+Function.SQL.NormCreate {
+    Input: sql: Address
+    Output: Address
+    Body: {
+        IfCondition EqualTo(sql, 0) ThenBlock: { ReturnValue(sql) }
+        i = SQL.SkipWs(sql, 0)
+        IfCondition EqualTo(SQL.WordAt(sql, i, "create"), 0) ThenBlock: { ReturnValue(sql) }
+        i = SQL.SkipWs(sql, SQLS.wend)
+        IfCondition EqualTo(SQL.WordAt(sql, i, "temporary"), 1) ThenBlock: { i = SQL.SkipWs(sql, SQLS.wend) }
+        IfCondition EqualTo(SQL.WordAt(sql, i, "temp"), 1) ThenBlock: { i = SQL.SkipWs(sql, SQLS.wend) }
+        kind = ""
+        IfCondition EqualTo(SQL.WordAt(sql, i, "unique"), 1) ThenBlock: {
+            i = SQL.SkipWs(sql, SQLS.wend)
+            IfCondition EqualTo(SQL.WordAt(sql, i, "index"), 0) ThenBlock: { ReturnValue(sql) }
+            kind = "CREATE UNIQUE INDEX "
+        }
+        IfCondition EqualTo(StringLength(kind), 0) ThenBlock: {
+            IfCondition EqualTo(SQL.WordAt(sql, i, "table"), 1) ThenBlock: { kind = "CREATE TABLE " }
+            IfCondition EqualTo(SQL.WordAt(sql, i, "index"), 1) ThenBlock: { kind = "CREATE INDEX " }
+            IfCondition EqualTo(SQL.WordAt(sql, i, "view"), 1) ThenBlock: { kind = "CREATE VIEW " }
+            IfCondition EqualTo(SQL.WordAt(sql, i, "trigger"), 1) ThenBlock: { kind = "CREATE TRIGGER " }
+        }
+        IfCondition EqualTo(StringLength(kind), 0) ThenBlock: { ReturnValue(sql) }
+        i = SQL.SkipWs(sql, SQLS.wend)
+        IfCondition EqualTo(SQL.WordAt(sql, i, "if"), 1) ThenBlock: {
+            j = SQL.SkipWs(sql, SQLS.wend)
+            IfCondition EqualTo(SQL.WordAt(sql, j, "not"), 1) ThenBlock: {
+                j = SQL.SkipWs(sql, SQLS.wend)
+                IfCondition EqualTo(SQL.WordAt(sql, j, "exists"), 1) ThenBlock: { i = SQL.SkipWs(sql, SQLS.wend) }
+            }
+        }
+        rest = SQL.Str(Add(sql, i), Subtract(StringLength(sql), i))
+        ReturnValue(SQL.HeapStr(StringConcat(kind, rest)))
+    }
+}
+
+Function.SQL.NoteRootOf {
+    Input: name: Address
+    Input: root: Integer
+    Body: {
+        IfCondition EqualTo(SQLS.roots, 0) ThenBlock: { SQLS.roots = Hash.New() }
+        Hash.Set(SQLS.roots, SQL.HeapStr(SQL.Lower(name)), Add(root, 1))
+    }
+}
+
+Function.SQL.RootOf {
+    Input: name: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLS.roots, 0) ThenBlock: { ReturnValue(0) }
+        r = Hash.Get(SQLS.roots, SQL.Lower(name))
+        IfCondition EqualTo(r, 0) ThenBlock: { ReturnValue(0) }
+        ReturnValue(Subtract(r, 1))
+    }
+}
+
+Function.SQL.MasterRow {
+    Input: rows: Address
+    Input: typ: Address
+    Input: name: Address
+    Input: tname: Address
+    Input: root: Integer
+    Input: sql: Address
+    Body: {
+        r = Array.Create(5)
+        Array.Push(r, SQL.TextH(typ))
+        Array.Push(r, SQL.TextH(name))
+        Array.Push(r, SQL.TextH(tname))
+        Array.Push(r, SQL.IntH(root))
+        IfCondition EqualTo(sql, 0) ThenBlock: {
+            Array.Push(r, SQL.VHeap(SQLV.NULL))
+        } ElseBlock: {
+            Array.Push(r, SQL.TextH(SQL.NormCreate(sql)))
+        }
+        Array.Push(rows, r)
+    }
+}
+
+// Rows of sqlite_master / sqlite_schema (type, name, tbl_name, rootpage,
+// sql), built from the live catalog in the same order and with the same
+// text SQL.SaveDB writes. rootpage comes from the last load or save (0 for
+// an object not yet written).
+Function.SQL.MasterRows {
+    Output: Address
+    Body: {
+        rows = Array.Create(8)
+        names = Hash.Keys(SQLS.tabs)
+        i = 0
+        nt = Array.Size(names)
+        WhileLoop LessThan(i, nt) {
+            nm = Array.Get(names, i)
+            tbl = Hash.Get(SQLS.tabs, nm)
+          IfCondition EqualTo(SQLD.IsTemp(nm), SQLD.mtemp) ThenBlock: {
+            tsql = RDMEM_64(tbl, 72)
+            usesql = 0
+            IfCondition NotEqual(tsql, 0) ThenBlock: {
+                IfCondition GreaterThan(StringLength(tsql), 0) ThenBlock: { usesql = 1 }
+            }
+            IfCondition EqualTo(usesql, 0) ThenBlock: { tsql = SQL.SchemaText(tbl) }
+            SQL.MasterRow(rows, "table", nm, nm, SQL.RootOf(nm), tsql)
+            keys = SQL.TabKeys(tbl)
+            ki = 0
+            anum = 0
+            nk = Array.Size(keys)
+            WhileLoop LessThan(ki, nk) {
+                key = Array.Get(keys, ki)
+                use = 1
+                cell0 = SQL.KeyMeta(tbl, key)
+                IfCondition NotEqual(cell0, 0) ThenBlock: {
+                    IfCondition EqualTo(RDMEM_64(cell0, 16), 2) ThenBlock: { use = 0 }
+                }
+                IfCondition EqualTo(SQL.KeyOwned(nm, key), 1) ThenBlock: { use = 0 }
+                IfCondition EqualTo(use, 1) ThenBlock: {
+                    anum = Add(anum, 1)
+                    iname = SQL.AutoName(nm, anum)
+                    SQL.MasterRow(rows, "index", iname, nm, SQL.RootOf(iname), 0)
+                }
+                ki = Add(ki, 1)
+            }
+            li = 0
+            nli = 0
+            IfCondition NotEqual(SQLS.idxlist, 0) ThenBlock: { nli = Array.Size(SQLS.idxlist) }
+            WhileLoop LessThan(li, nli) {
+                idx = Array.Get(SQLS.idxlist, li)
+                iname2 = RDMEM_64(idx)
+                IfCondition EqualTo(SQL.FindIdx(iname2), idx) ThenBlock: {
+                    IfCondition EqualTo(SQL.EqStr(RDMEM_64(idx, 8), nm), 1) ThenBlock: {
+                        SQL.MasterRow(rows, "index", iname2, nm, SQL.RootOf(iname2), RDMEM_64(idx, 32))
+                    }
+                }
+                li = Add(li, 1)
+            }
+          }
+            i = Add(i, 1)
+        }
+        Array.Destroy(names)
+        vnames = Hash.Keys(SQLS.views)
+        j = 0
+        WhileLoop LessThan(j, Array.Size(vnames)) {
+            vn = Array.Get(vnames, j)
+            vw = Hash.Get(SQLS.views, vn)
+            vsql = RDMEM_64(vw, 16)
+            usev = 0
+            IfCondition NotEqual(vsql, 0) ThenBlock: {
+                IfCondition GreaterThan(StringLength(vsql), 0) ThenBlock: { usev = 1 }
+            }
+            IfCondition EqualTo(usev, 0) ThenBlock: {
+                body = RDMEM_64(vw, 8)
+                IfCondition EqualTo(body, 0) ThenBlock: { body = "" }
+                vsql = StringConcat(StringConcat(StringConcat("create view ", vn), " as "), body)
+            }
+            IfCondition EqualTo(SQLD.IsTemp(vn), SQLD.mtemp) ThenBlock: { SQL.MasterRow(rows, "view", vn, vn, 0, vsql) }
+            j = Add(j, 1)
+        }
+        Array.Destroy(vnames)
+        tnames = Hash.Keys(SQLS.trigs)
+        tj = 0
+        WhileLoop LessThan(tj, Array.Size(tnames)) {
+            tn = Array.Get(tnames, tj)
+            tr = Hash.Get(SQLS.trigs, tn)
+            trs = RDMEM_64(tr, 56)
+            IfCondition EqualTo(trs, 0) ThenBlock: { trs = SQL.TrigSql(tr) }
+            IfCondition EqualTo(SQLD.IsTemp(tn), SQLD.mtemp) ThenBlock: { SQL.MasterRow(rows, "trigger", tn, RDMEM_64(tr, 8), 0, trs) }
+            tj = Add(tj, 1)
+        }
+        Array.Destroy(tnames)
+        ReturnValue(rows)
+    }
+}
+
+Function.SQL.MasterNames {
+    Output: Address
+    Body: {
+        a = Array.Create(5)
+        Array.Push(a, "type")
+        Array.Push(a, "name")
+        Array.Push(a, "tbl_name")
+        Array.Push(a, "rootpage")
+        Array.Push(a, "sql")
+        ReturnValue(a)
+    }
+}
+
+// 1 sqlite_master / sqlite_schema, 2 the (always empty) temp schema.
+Function.SQL.IsMaster {
+    Input: nm: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(nm, 0) ThenBlock: { ReturnValue(0) }
+        low = SQL.Lower(nm)
+        IfCondition EqualTo(SQL.EqStr(low, "sqlite_master"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(low, "sqlite_schema"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(low, "sqlite_temp_master"), 1) ThenBlock: { ReturnValue(2) }
+        IfCondition EqualTo(SQL.EqStr(low, "sqlite_temp_schema"), 1) ThenBlock: { ReturnValue(2) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQL.SchemaRec {
+    Input: typ: Address
+    Input: name: Address
+    Input: tname: Address
+    Input: root: Integer
+    Input: sql: Address
+    Input: rid: Integer
+    Output: Address
+    Body: {
+        SQLS.rsig = BitwiseAnd(Add(SQLS.rsig, SQL.RootMix(name, root)), 1152921504606846975)
+        SQL.NoteRootOf(name, root)
+        SQLF.BodyReset()
+        SQL.AddText(typ)
+        SQL.AddText(name)
+        SQL.AddText(tname)
+        SQLF.AddInt(root)
+        SQL.AddText(SQL.NormCreate(sql))
+        ok = SQLF.FinishRec()
+        IfCondition EqualTo(ok, 0) ThenBlock: { ReturnValue(0) }
+        pay = SQLF.pay
+        plen = SQLF.paylen
+        c = SQLF.Cell(rid, pay, plen)
+        ReturnValue(c)
+    }
+}
+
+Function.SQL.PlaceSchema {
+    Input: cells: Address
+    Output: Integer
+    Body: {
+        n = Array.Size(cells)
+        fit = SQL.Fits(cells)
+        IfCondition EqualTo(fit, 1) ThenBlock: {
+            i = 0
+            WhileLoop LessThan(i, n) {
+                c = Array.Get(cells, i)
+                rid = RDMEM_64(c)
+                pay = RDMEM_64(c, 8)
+                plen = RDMEM_64(c, 16)
+                loc = SQLF.Local(plen)
+                ovf = 0
+                IfCondition LessThan(loc, plen) ThenBlock: {
+                    ovf = SQLF.WriteOv(pay, plen, loc)
+                    IfCondition EqualTo(ovf, 0) ThenBlock: {
+                        SQLF.err = 1
+                        ReturnValue(0)
+                    }
+                }
+                ok = SQLF.AddLeaf(1, 100, pay, plen, rid, ovf)
+                IfCondition EqualTo(ok, 0) ThenBlock: {
+                    SQLF.err = 1
+                    ReturnValue(0)
+                }
+                i = Add(i, 1)
+            }
+            ReturnValue(1)
+        }
+        root = SQLF.BuildTable(cells)
+        IfCondition EqualTo(root, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.err, 0) ThenBlock: { ReturnValue(0) }
+        page = SQLF.Page(1)
+        MemorySet(page, 0, SQLF.ps)
+        SQLF.StartInterior(1, 100)
+        SQLF.PutBE32(page, 108, root)
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.IdxCmp {
+    Input: x: Address
+    Input: y: Address
+    Input: coll: Integer
+    Output: Integer
+    Body: {
+        nx = SQL.IsNull(x)
+        ny = SQL.IsNull(y)
+        IfCondition And(EqualTo(nx, 1), EqualTo(ny, 1)) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(nx, 1) ThenBlock: { ReturnValue(Subtract(0, 1)) }
+        IfCondition EqualTo(ny, 1) ThenBlock: { ReturnValue(1) }
+        ReturnValue(SQL.CmpColl(x, y, coll))
+    }
+}
+
+Function.SQL.KeyCmp {
+    Input: tbl: Address
+    Input: ia: Integer
+    Input: ib: Integer
+    Input: key: Address
+    Input: desc: Address
+    Output: Integer
+    Body: {
+        ra = SQL.RowAt(tbl, ia)
+        rb = SQL.RowAt(tbl, ib)
+        i = 0
+        n = Array.Size(key)
+        WhileLoop LessThan(i, n) {
+            c = Array.Get(key, i)
+            va = Array.Get(ra, c)
+            vb = Array.Get(rb, c)
+            col = SQL.ColAt(tbl, c)
+            coll = SQL.ColColl(col)
+            IfCondition NotEqual(SQLS.kcoll, 0) ThenBlock: {
+                raw = Array.Get(SQLS.kcoll, i)
+                IfCondition GreaterThan(raw, 0) ThenBlock: { coll = Subtract(raw, 1) }
+            }
+            d = SQL.IdxCmp(va, vb, coll)
+            IfCondition NotEqual(desc, 0) ThenBlock: {
+                rev = Array.Get(desc, i)
+                IfCondition EqualTo(rev, 1) ThenBlock: { d = Subtract(0, d) }
+            }
+            IfCondition NotEqual(d, 0) ThenBlock: { ReturnValue(d) }
+            i = Add(i, 1)
+        }
+        ida = SQL.RowidAt(tbl, ia)
+        idb = SQL.RowidAt(tbl, ib)
+        IfCondition LessThan(ida, idb) ThenBlock: { ReturnValue(Subtract(0, 1)) }
+        IfCondition GreaterThan(ida, idb) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQL.OrderKey {
+    Input: tbl: Address
+    Input: key: Address
+    Input: desc: Address
+    Output: Address
+    Body: {
+        n = SQL.NRows(tbl)
+        cap = n
+        IfCondition LessThan(cap, 1) ThenBlock: { cap = 1 }
+        ord = Array.Create(cap)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            Array.Push(ord, i)
+            i = Add(i, 1)
+        }
+        aux = Array.Create(cap)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            Array.Push(aux, 0)
+            i = Add(i, 1)
+        }
+        width = 1
+        WhileLoop LessThan(width, n) {
+            i = 0
+            WhileLoop LessThan(i, n) {
+                left = i
+                mid = Add(i, width)
+                IfCondition GreaterThan(mid, n) ThenBlock: { mid = n }
+                right = Add(mid, width)
+                IfCondition GreaterThan(right, n) ThenBlock: { right = n }
+                a = left
+                b = mid
+                k = left
+                WhileLoop LessThan(k, right) {
+                    takeb = 0
+                    IfCondition GreaterEqual(a, mid) ThenBlock: { takeb = 1 }
+                    IfCondition And(EqualTo(takeb, 0), LessThan(b, right)) ThenBlock: {
+                        ia = Array.Get(ord, a)
+                        ib = Array.Get(ord, b)
+                        cmp = SQL.KeyCmp(tbl, ia, ib, key, desc)
+                        IfCondition GreaterThan(cmp, 0) ThenBlock: { takeb = 1 }
+                    }
+                    IfCondition EqualTo(takeb, 1) ThenBlock: {
+                        Array.Set(aux, k, Array.Get(ord, b))
+                        b = Add(b, 1)
+                    } ElseBlock: {
+                        Array.Set(aux, k, Array.Get(ord, a))
+                        a = Add(a, 1)
+                    }
+                    k = Add(k, 1)
+                }
+                i = Add(i, Multiply(width, 2))
+            }
+            j = 0
+            WhileLoop LessThan(j, n) {
+                Array.Set(ord, j, Array.Get(aux, j))
+                j = Add(j, 1)
+            }
+            width = Multiply(width, 2)
+        }
+        Array.Destroy(aux)
+        ReturnValue(ord)
+    }
+}
+
+Function.SQL.EncodeKey {
+    Input: row: Address
+    Input: rid: Integer
+    Input: key: Address
+    Output: Address
+    Body: {
+        SQLF.BodyReset()
+        i = 0
+        n = Array.Size(key)
+        WhileLoop LessThan(i, n) {
+            c = Array.Get(key, i)
+            v = Array.Get(row, c)
+            SQL.AddVal(v)
+            i = Add(i, 1)
+        }
+        SQLF.AddInt(rid)
+        ok = SQLF.FinishRec()
+        IfCondition EqualTo(ok, 0) ThenBlock: { ReturnValue(0) }
+        pay = SQLF.pay
+        plen = SQLF.paylen
+        cell = SQLF.Cell(rid, pay, plen)
+        ReturnValue(cell)
+    }
+}
+
+Function.SQL.IndexCells {
+    Input: tbl: Address
+    Input: key: Address
+    Input: desc: Address
+    Output: Address
+    Body: {
+        ord = SQL.OrderKey(tbl, key, desc)
+        cells = Array.Create(8)
+        i = 0
+        n = Array.Size(ord)
+        WhileLoop LessThan(i, n) {
+            ix = Array.Get(ord, i)
+            row = SQL.RowAt(tbl, ix)
+            rid = SQL.RowidAt(tbl, ix)
+            cell = SQL.EncodeKey(row, rid, key)
+            IfCondition EqualTo(cell, 0) ThenBlock: {
+                Array.Destroy(ord)
+                ReturnValue(cells)
+            }
+            Array.Push(cells, cell)
+            i = Add(i, 1)
+        }
+        Array.Destroy(ord)
+        ReturnValue(cells)
+    }
+}
+
+Function.SQL.KeyIsIpk {
+    Input: tbl: Address
+    Input: key: Address
+    Output: Integer
+    Body: {
+        ipk = SQL.TabIpk(tbl)
+        IfCondition LessThan(ipk, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(Array.Size(key), 1) ThenBlock: { ReturnValue(0) }
+        c0 = Array.Get(key, 0)
+        IfCondition EqualTo(c0, ipk) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQL.AutoName {
+    Input: tname: Address
+    Input: n: Integer
+    Output: Address
+    Body: {
+        num = SQL.IntText(n)
+        s = StringConcat("sqlite_autoindex_", tname)
+        s = StringConcat(s, "_")
+        s = StringConcat(s, num)
+        ReturnValue(s)
+    }
+}
+
+Function.SQL.KeyOwned {
+    Input: tname: Address
+    Input: key: Address
+    Output: Integer
+    Body: {
+        list = SQLS.idxlist
+        IfCondition EqualTo(list, 0) ThenBlock: { ReturnValue(0) }
+        i = 0
+        n = Array.Size(list)
+        WhileLoop LessThan(i, n) {
+            idx = Array.Get(list, i)
+            owned = SQL.FindIdx(RDMEM_64(idx))
+            IfCondition EqualTo(owned, idx) ThenBlock: {
+                tb = RDMEM_64(idx, 8)
+                cols = RDMEM_64(idx, 24)
+                hit = 0
+                IfCondition EqualTo(cols, key) ThenBlock: { hit = 1 }
+                IfCondition EqualTo(SQL.EqStr(tb, tname), 0) ThenBlock: { hit = 0 }
+                IfCondition EqualTo(hit, 1) ThenBlock: { ReturnValue(1) }
+            }
+            i = Add(i, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+Function.SQL.EmitIdx {
+    Input: tbl: Address
+    Input: key: Address
+    Input: desc: Address
+    Input: iname: Address
+    Input: sql: Address
+    Input: srid: Integer
+    Output: Address
+    Body: {
+        icells = SQL.IndexCells(tbl, key, desc)
+        IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
+            SQL.FreeCells(icells)
+            ReturnValue(0)
+        }
+        iroot = SQLF.BuildIndex(icells)
+        SQL.FreeCells(icells)
+        IfCondition EqualTo(iroot, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.err, 0) ThenBlock: { ReturnValue(0) }
+        tname = RDMEM_64(tbl)
+        irec = SQL.SchemaRec("index", iname, tname, iroot, sql, srid)
+        ReturnValue(irec)
+    }
+}
+
+Function.SQL.SaveDB {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLS.dbpath, 0) ThenBlock: { ReturnValue(1) }
+        // Nothing written since the last commit (every row write goes
+        // through SQL.Touch, every schema change through NoteRebuild).
+        IfCondition And(EqualTo(SQLS.chg, 0), EqualTo(SQLS.ddl, 0)) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLS.chg, 1) ThenBlock: {
+            ap = SQL.ApplyDelta()
+            IfCondition EqualTo(ap, 1) ThenBlock: {
+                SQLS.chg = 0
+                SQLS.atbl = 0
+                SQLD.ndelta = Add(SQLD.ndelta, 1)
+                ReturnValue(1)
+            }
+            IfCondition EqualTo(ap, -1) ThenBlock: { ReturnValue(0) }
+        }
+        SQLF.Reset()
+        nxt = Add(SQLS.dbgen, 1)
+        SQLF.change = nxt
+        SQLS.rsig = 0
+        SQLF.err = 0
+        p1 = SQLF.Alloc()
+        IfCondition EqualTo(p1, 0) ThenBlock: { ReturnValue(0) }
+        SQLF.StartLeaf(1, 100)
+        schema = Array.Create(8)
+        srid = 1
+        names = Hash.Keys(SQLS.tabs)
+        i = 0
+        nt = Array.Size(names)
+        WhileLoop LessThan(i, nt) {
+            nm = Array.Get(names, i)
+            tbl = Hash.Get(SQLS.tabs, nm)
+          IfCondition EqualTo(SQLD.IsTemp(nm), 0) ThenBlock: {
+            root = SQL.BuildTbl(tbl)
+            IfCondition EqualTo(root, 0) ThenBlock: { ReturnValue(0) }
+            SQLS.hold = RDMEM_64(tbl, 72)
+            use = 0
+            IfCondition NotEqual(SQLS.hold, 0) ThenBlock: {
+                IfCondition GreaterThan(StringLength(SQLS.hold), 0) ThenBlock: { use = 1 }
+            }
+            IfCondition EqualTo(use, 0) ThenBlock: { SQLS.hold = SQL.SchemaText(tbl) }
+            rec = SQL.SchemaRec("table", nm, nm, root, SQLS.hold, srid)
+            IfCondition EqualTo(rec, 0) ThenBlock: { ReturnValue(0) }
+            Array.Push(schema, rec)
+            srid = Add(srid, 1)
+            keys = SQL.TabKeys(tbl)
+            ki = 0
+            anum = 0
+            nk = Array.Size(keys)
+            WhileLoop LessThan(ki, nk) {
+                key = Array.Get(keys, ki)
+                use = 1
+                cell0 = SQL.KeyMeta(tbl, key)
+                IfCondition NotEqual(cell0, 0) ThenBlock: {
+                    IfCondition EqualTo(RDMEM_64(cell0, 16), 2) ThenBlock: { use = 0 }
+                }
+                IfCondition EqualTo(SQL.KeyOwned(nm, key), 1) ThenBlock: { use = 0 }
+                IfCondition EqualTo(use, 1) ThenBlock: {
+                    anum = Add(anum, 1)
+                    iname = SQL.AutoName(nm, anum)
+                    dsc0 = 0
+                    cell = SQL.KeyMeta(tbl, key)
+                    IfCondition NotEqual(cell, 0) ThenBlock: {
+                        dsc0 = RDMEM_64(cell)
+                        SQLS.kcoll = RDMEM_64(cell, 8)
+                    }
+                    irec = SQL.EmitIdx(tbl, key, dsc0, iname, 0, srid)
+                    SQLS.kcoll = 0
+                    IfCondition EqualTo(irec, 0) ThenBlock: { ReturnValue(0) }
+                    Array.Push(schema, irec)
+                    srid = Add(srid, 1)
+                }
+                ki = Add(ki, 1)
+            }
+            li = 0
+            nli = 0
+            IfCondition NotEqual(SQLS.idxlist, 0) ThenBlock: { nli = Array.Size(SQLS.idxlist) }
+            WhileLoop LessThan(li, nli) {
+                idx = Array.Get(SQLS.idxlist, li)
+                iname2 = RDMEM_64(idx)
+                IfCondition EqualTo(SQL.FindIdx(iname2), idx) ThenBlock: {
+                    tb = RDMEM_64(idx, 8)
+                    IfCondition EqualTo(SQL.EqStr(tb, nm), 1) ThenBlock: {
+                        cols = RDMEM_64(idx, 24)
+                        dsc = RDMEM_64(idx, 40)
+                        isql = RDMEM_64(idx, 32)
+                        SQLS.kcoll = RDMEM_64(idx, 48)
+                        irec2 = SQL.EmitIdx(tbl, cols, dsc, iname2, isql, srid)
+                        SQLS.kcoll = 0
+                        IfCondition EqualTo(irec2, 0) ThenBlock: { ReturnValue(0) }
+                        Array.Push(schema, irec2)
+                        srid = Add(srid, 1)
+                    }
+                }
+                li = Add(li, 1)
+            }
+          }
+            i = Add(i, 1)
+        }
+        Array.Destroy(names)
+        vnames = Hash.Keys(SQLS.views)
+        j = 0
+        nv = Array.Size(vnames)
+        WhileLoop LessThan(j, nv) {
+            vn = Array.Get(vnames, j)
+            vw = Hash.Get(SQLS.views, vn)
+          IfCondition EqualTo(SQLD.IsTemp(vn), 0) ThenBlock: {
+            SQLS.hold = RDMEM_64(vw, 16)
+            usev = 0
+            IfCondition NotEqual(SQLS.hold, 0) ThenBlock: {
+                IfCondition GreaterThan(StringLength(SQLS.hold), 0) ThenBlock: { usev = 1 }
+            }
+            IfCondition EqualTo(usev, 0) ThenBlock: {
+                body = RDMEM_64(vw, 8)
+                IfCondition EqualTo(body, 0) ThenBlock: { body = "" }
+                sqlv = StringConcat("create view ", vn)
+                sqlv = StringConcat(sqlv, " as ")
+                SQLS.hold = StringConcat(sqlv, body)
+            }
+            rec2 = SQL.SchemaRec("view", vn, vn, 0, SQLS.hold, srid)
+            IfCondition EqualTo(rec2, 0) ThenBlock: { ReturnValue(0) }
+            Array.Push(schema, rec2)
+            srid = Add(srid, 1)
+          }
+            j = Add(j, 1)
+        }
+        Array.Destroy(vnames)
+        tnames = Hash.Keys(SQLS.trigs)
+        tj = 0
+        nt = Array.Size(tnames)
+        WhileLoop LessThan(tj, nt) {
+            tn = Array.Get(tnames, tj)
+            tr = Hash.Get(SQLS.trigs, tn)
+            tb = RDMEM_64(tr, 8)
+          IfCondition EqualTo(SQLD.IsTemp(tn), 0) ThenBlock: {
+            tsql = RDMEM_64(tr, 56)
+            IfCondition EqualTo(tsql, 0) ThenBlock: { tsql = SQL.TrigSql(tr) }
+            rec3 = SQL.SchemaRec("trigger", tn, tb, 0, tsql, srid)
+            IfCondition EqualTo(rec3, 0) ThenBlock: { ReturnValue(0) }
+            Array.Push(schema, rec3)
+            srid = Add(srid, 1)
+          }
+            tj = Add(tj, 1)
+        }
+        Array.Destroy(tnames)
+        placed = SQL.PlaceSchema(schema)
+        SQL.FreeCells(schema)
+        IfCondition EqualTo(placed, 0) ThenBlock: { ReturnValue(0) }
+        // The schema cookie moves on DDL or when a root page moved (this
+        // rebuild lays pages out afresh); then other connections reparse.
+        bump = SQLS.ddl
+        IfCondition NotEqual(SQLS.rsig, SQLS.lsig) ThenBlock: { bump = 1 }
+        IfCondition NotEqual(bump, 0) ThenBlock: { SQLS.scookie = Add(SQLS.scookie, 1) }
+        SQLF.cookie = SQLS.scookie
+        pub = SQLF.Publish(SQLS.dbpath)
+        IfCondition EqualTo(pub, 0) ThenBlock: { ReturnValue(0) }
+        SQLS.ddl = 0
+        SQLS.lsig = SQLS.rsig
+        SQLS.dbgen = SQLF.change
+        SQLS.chg = 0
+        SQLS.atbl = 0
+        SQLF.live = 1
+        SQLD.LogClear()
+        SQLD.nfull = Add(SQLD.nfull, 1)
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.ReadSers {
+    Input: pay: Address
+    Output: Address
+    Body: {
+        hs = SQLF.VarGet(pay, 0)
+        at = SQLF.vnext
+        sers = Array.Create(8)
+        WhileLoop LessThan(at, hs) {
+            st = SQLF.VarGet(pay, at)
+            at = SQLF.vnext
+            Array.Push(sers, st)
+        }
+        SQLF.bpos = hs
+        ReturnValue(sers)
+    }
+}
+
+Function.SQL.SkipSer {
+    Input: st: Integer
+    Body: {
+        n = SQLF.SerSize(st)
+        SQLF.bpos = Add(SQLF.bpos, n)
+    }
+}
+
+Function.SQL.TakeVal {
+    Input: pay: Address
+    Input: st: Integer
+    Output: Address
+    Body: {
+        IfCondition EqualTo(st, 0) ThenBlock: { ReturnValue(SQL.VHeap(SQLV.NULL)) }
+        IfCondition EqualTo(st, 8) ThenBlock: { ReturnValue(SQL.IntH(0)) }
+        IfCondition EqualTo(st, 9) ThenBlock: { ReturnValue(SQL.IntH(1)) }
+        IfCondition And(GreaterEqual(st, 1), LessEqual(st, 6)) ThenBlock: {
+            n = SQLF.SerSize(st)
+            off = SQLF.bpos
+            bits = SQLF.BeGet(pay, off, n)
+            SQLF.bpos = Add(SQLF.bpos, n)
+            ReturnValue(SQL.IntH(bits))
+        }
+        IfCondition EqualTo(st, 7) ThenBlock: {
+            off2 = SQLF.bpos
+            bits2 = SQLF.BeGet(pay, off2, 8)
+            SQLF.bpos = Add(SQLF.bpos, 8)
+            ReturnValue(SQL.RealH(bits2))
+        }
+        n2 = SQLF.SerSize(st)
+        buf = Allocate(Add(n2, 1))
+        MemorySet(buf, 0, Add(n2, 1))
+        IfCondition GreaterThan(n2, 0) ThenBlock: {
+            src = Add(pay, SQLF.bpos)
+            MemoryCopy(buf, src, n2)
+        }
+        SQLF.bpos = Add(SQLF.bpos, n2)
+        odd = Modulo(st, 2)
+        IfCondition EqualTo(odd, 1) ThenBlock: { ReturnValue(SQL.TextH(buf)) }
+        ReturnValue(SQL.BlobH(buf, n2))
+    }
+}
+
+Function.SQL.DecodePlain {
+    Input: pay: Address
+    Input: plen: Integer
+    Output: Address
+    Body: {
+        sers = SQL.ReadSers(pay)
+        ns = Array.Size(sers)
+        vals = Array.Create(ns)
+        i = 0
+        WhileLoop LessThan(i, ns) {
+            st = Array.Get(sers, i)
+            v = SQL.TakeVal(pay, st)
+            Array.Push(vals, v)
+            i = Add(i, 1)
+        }
+        ReturnValue(vals)
+    }
+}
+
+Function.SQL.DecodeRow {
+    Input: tbl: Address
+    Input: pay: Address
+    Input: plen: Integer
+    Input: rid: Integer
+    Output: Address
+    Body: {
+        sers = SQL.ReadSers(pay)
+        ns = Array.Size(sers)
+        nc = SQL.ColCount(tbl)
+        ipk = SQL.TabIpk(tbl)
+        vals = Array.Create(nc)
+        si = 0
+        ci = 0
+        WhileLoop LessThan(ci, nc) {
+            col = SQL.ColAt(tbl, ci)
+            virt = BitwiseAnd(SQL.ColBits(col), 16)
+            IfCondition NotEqual(virt, 0) ThenBlock: {
+                hv0 = SQL.VHeap(SQLV.NULL)
+                Array.Push(vals, hv0)
+            } ElseBlock: {
+                IfCondition EqualTo(ci, ipk) ThenBlock: {
+                    IfCondition LessThan(si, ns) ThenBlock: {
+                        st = Array.Get(sers, si)
+                        SQL.SkipSer(st)
+                        si = Add(si, 1)
+                    }
+                    hv = SQL.IntH(rid)
+                    Array.Push(vals, hv)
+                } ElseBlock: {
+                    IfCondition LessThan(si, ns) ThenBlock: {
+                        st2 = Array.Get(sers, si)
+                        hv2 = SQL.TakeVal(pay, st2)
+                        Array.Push(vals, hv2)
+                        si = Add(si, 1)
+                    } ElseBlock: {
+                        hv3 = SQL.VHeap(SQLV.NULL)
+                        Array.Push(vals, hv3)
+                    }
+                }
+            }
+            ci = Add(ci, 1)
+        }
+        WhileLoop LessThan(si, ns) {
+            st3 = Array.Get(sers, si)
+            SQL.SkipSer(st3)
+            si = Add(si, 1)
+        }
+        SQL.FillGen(tbl, vals)
+        ReturnValue(vals)
+    }
+}
+
+Function.SQL.LoadRow {
+    Input: tbl: Address
+    Input: vals: Address
+    Input: rid: Integer
+    Body: {
+        rows = SQL.TabRows(tbl)
+        ids = SQL.TabRowids(tbl)
+        Array.Push(rows, vals)
+        Array.Push(ids, rid)
+    }
+}
+
+Function.SQL.LoadDB {
+    Output: Integer
+    Body: {
+        cells = SQLF.Walk(1)
+        IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
+            SQL.Fail("malformed")
+            ReturnValue(0)
+        }
+        n = Array.Size(cells)
+        slots = Array.Create(8)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            cell = Array.Get(cells, i)
+            pay = RDMEM_64(cell, 8)
+            plen = RDMEM_64(cell, 16)
+            vals = SQL.DecodePlain(pay, plen)
+            kind = 0
+            nm = ""
+            sql = ""
+            root = 0
+            IfCondition GreaterEqual(Array.Size(vals), 5) ThenBlock: {
+                tval = Array.Get(vals, 0)
+                nval = Array.Get(vals, 1)
+                rval = Array.Get(vals, 3)
+                sval = Array.Get(vals, 4)
+                low = SQL.Lower(SQL.VTxt(tval))
+                IfCondition EqualTo(SQL.EqStr(low, "table"), 1) ThenBlock: { kind = 1 }
+                IfCondition EqualTo(SQL.EqStr(low, "view"), 1) ThenBlock: { kind = 2 }
+                IfCondition EqualTo(SQL.EqStr(low, "index"), 1) ThenBlock: { kind = 3 }
+                IfCondition EqualTo(SQL.EqStr(low, "trigger"), 1) ThenBlock: { kind = 4 }
+                nm = SQL.HeapStr(SQL.VTxt(nval))
+                sql = ""
+                IfCondition EqualTo(SQL.IsNull(sval), 0) ThenBlock: {
+                    raws = SQL.VTxt(sval)
+                    IfCondition NotEqual(raws, 0) ThenBlock: { sql = SQL.HeapStr(raws) }
+                }
+                root = SQL.VBits(rval)
+            }
+            slot = Allocate(32)
+            MemorySet(slot, 0, 32)
+            WRMEM_64(slot, kind)
+            WRMEM_64(slot, 8, nm)
+            WRMEM_64(slot, 16, sql)
+            WRMEM_64(slot, 24, root)
+            Array.Push(slots, slot)
+            i = Add(i, 1)
+        }
+        lsig = 0
+        q = 0
+        WhileLoop LessThan(q, Array.Size(slots)) {
+            sq = Array.Get(slots, q)
+            lsig = BitwiseAnd(Add(lsig, SQL.RootMix(RDMEM_64(sq, 8), RDMEM_64(sq, 24))), 1152921504606846975)
+            q = Add(q, 1)
+        }
+        SQLS.lsig = lsig
+        q = 0
+        WhileLoop LessThan(q, Array.Size(slots)) {
+            sq2 = Array.Get(slots, q)
+            SQL.NoteRootOf(RDMEM_64(sq2, 8), RDMEM_64(sq2, 24))
+            q = Add(q, 1)
+        }
+        j = 0
+        ns = Array.Size(slots)
+        WhileLoop LessThan(j, ns) {
+            slot2 = Array.Get(slots, j)
+            kind2 = RDMEM_64(slot2)
+            IfCondition Or(EqualTo(kind2, 1), EqualTo(kind2, 2)) ThenBlock: {
+                sql2 = RDMEM_64(slot2, 16)
+                ok = SQL.Exec(sql2)
+                IfCondition EqualTo(ok, 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(kind2, 1) ThenBlock: {
+                    nm2 = RDMEM_64(slot2, 8)
+                    low2 = SQL.Lower(nm2)
+                    tbl = SQL.FindTab(low2)
+                    IfCondition EqualTo(tbl, 0) ThenBlock: {
+                        SQL.Fail("load")
+                        ReturnValue(0)
+                    }
+                    root2 = RDMEM_64(slot2, 24)
+                    rows = SQLF.Walk(root2)
+                    IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
+                        SQL.Fail("malformed")
+                        ReturnValue(0)
+                    }
+                    r = 0
+                    nr = Array.Size(rows)
+                    WhileLoop LessThan(r, nr) {
+                        rc = Array.Get(rows, r)
+                        rid = RDMEM_64(rc)
+                        pay2 = RDMEM_64(rc, 8)
+                        plen2 = RDMEM_64(rc, 16)
+                        rv = SQL.DecodeRow(tbl, pay2, plen2, rid)
+                        SQL.LoadRow(tbl, rv, rid)
+                        r = Add(r, 1)
+                    }
+                }
+            }
+            j = Add(j, 1)
+        }
+        k = 0
+        WhileLoop LessThan(k, ns) {
+            slot3 = Array.Get(slots, k)
+            kind3 = RDMEM_64(slot3)
+            IfCondition Or(EqualTo(kind3, 3), EqualTo(kind3, 4)) ThenBlock: {
+                sql3 = RDMEM_64(slot3, 16)
+                IfCondition GreaterThan(StringLength(sql3), 0) ThenBlock: {
+                    ok3 = SQL.Exec(sql3)
+                    IfCondition EqualTo(ok3, 0) ThenBlock: { ReturnValue(0) }
+                }
+            }
+            k = Add(k, 1)
+        }
+        ReturnValue(1)
+    }
+}
+
+// Read the database file into the catalog. The caller holds SHARED on
+// SQLL.fd. A new (empty) file gets page 1. A WAL left by sqlite3 is applied
+// and, when no other connection is open, checkpointed in place; otherwise
+// the connection stays read-only (SQLF.walon) and writes report busy.
+// 1 ok, 0 error.
+Function.SQL.LoadFile {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        SQLS.loading = 1
+        SQLS.dbpath = 0
+        tstash = SQLD.TempStash()
+        SQL.ClearCat()
+        SQLF.Reset()
+        SQLD.LogClear()
+        SQLS.chg = 0
+        SQLS.atbl = 0
+        rc = SQLF.ReadFile(path)
+        IfCondition EqualTo(rc, -2) ThenBlock: {
+            SQLS.loading = 0
+            SQL.Fail("database is locked")
+            ReturnValue(0)
+        }
+        IfCondition LessThan(rc, 0) ThenBlock: {
+            SQLS.loading = 0
+            SQL.Fail("malformed")
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(rc, 0) ThenBlock: {
+            SQLF.Reset()
+            SQLF.change = 1
+            SQLF.cookie = 0
+            pg = SQLF.Alloc()
+            IfCondition EqualTo(pg, 0) ThenBlock: {
+                SQLS.loading = 0
+                SQL.Fail("io")
+                ReturnValue(0)
+            }
+            SQLF.StartLeaf(pg, 100)
+            pub = SQLF.Publish(path)
+            IfCondition EqualTo(pub, 0) ThenBlock: {
+                SQLS.loading = 0
+                IfCondition NotEqual(SQLL.busy, 0) ThenBlock: { SQL.Fail("database is locked") } ElseBlock: { SQL.Fail("io") }
+                ReturnValue(0)
+            }
+            SQLS.dbgen = 1
+            SQLS.scookie = 0
+            SQLS.ddl = 0
+            SQLS.lsig = 0
+            SQLS.dbpath = SQL.HeapStr(path)
+            SQLS.loading = 0
+            ReturnValue(1)
+        }
+        p1 = SQLF.Page(1)
+        SQLS.dbgen = SQLF.Be32(p1, 24)
+        SQLS.scookie = SQLF.Be32(p1, 40)
+        SQLS.ddl = 0
+        ok = SQL.LoadDB()
+        IfCondition EqualTo(ok, 0) ThenBlock: {
+            SQLS.loading = 0
+            ReturnValue(0)
+        }
+        SQLD.TempRestore(tstash)
+        SQLS.chg = 0
+        SQLS.ddl = 0
+        // The image is the file: commits can edit it in place right away
+        // when every index maps to its root without guessing.
+        SQLF.live = SQL.LiveOk()
+        IfCondition NotEqual(SQLF.walon, 0) ThenBlock: {
+            SQLF.cookie = SQLS.scookie
+            SQLF.change = Add(SQLS.dbgen, 1)
+            ck = SQLF.Checkpoint(path)
+            IfCondition EqualTo(ck, 1) ThenBlock: { SQLS.dbgen = SQLF.change }
+            IfCondition EqualTo(ck, 0) ThenBlock: {
+                SQLS.loading = 0
+                SQL.Fail("io")
+                ReturnValue(0)
+            }
+        }
+        SQLL.NoteFile()
+        SQLS.dbpath = SQL.HeapStr(path)
+        SQLS.loading = 0
+        ReturnValue(1)
+    }
+}
+
+// 1 when every table and index of the loaded file has a known root and no
+// table has two automatic indexes (whose numbering could differ from the
+// one that wrote the file).
+Function.SQL.LiveOk {
+    Output: Integer
+    Body: {
+        names = Hash.Keys(SQLS.tabs)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(names)) {
+            nm = Array.Get(names, i)
+            IfCondition EqualTo(SQLD.IsTemp(nm), 0) ThenBlock: {
+                tbl = Hash.Get(SQLS.tabs, nm)
+                IfCondition LessEqual(SQL.RootOf(nm), 1) ThenBlock: { ReturnValue(0) }
+                ix = SQLD.Indexes(tbl)
+                auto = 0
+                k = 0
+                WhileLoop LessThan(k, Array.Size(ix)) {
+                    iname = RDMEM_64(Array.Get(ix, k), 24)
+                    IfCondition LessEqual(SQL.RootOf(iname), 1) ThenBlock: { ReturnValue(0) }
+                    IfCondition GreaterThan(StringLength(iname), 17) ThenBlock: {
+                        IfCondition EqualTo(SQL.MemCmp(iname, 17, "sqlite_autoindex_", 17), 0) ThenBlock: { auto = Add(auto, 1) }
+                    }
+                    k = Add(k, 1)
+                }
+                IfCondition GreaterThan(auto, 1) ThenBlock: { ReturnValue(0) }
+            }
+            i = Add(i, 1)
+        }
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.CloseFd {
+    Body: {
+        SQLW.EndWrite()
+        SQLW.Detach()
+        IfCondition NotEqual(SQLL.open, 0) ThenBlock: {
+            SQLL.Down(0)
+            SystemCall(3, SQLL.fd)
+            SQLL.open = 0
+            SQLL.lock = 0
+        }
+    }
+}
+
+Function.SQL.OpenDB {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQL.Boot(), 0) ThenBlock: { ReturnValue(0) }
+        SQL.CloseDB()
+        SQL.Reset()
+        IfCondition NotEqual(SQLD.temps, 0) ThenBlock: {
+            Hash.Destroy(SQLD.temps)
+            SQLD.temps = 0
+        }
+        fd = SystemCall(2, path, 66, 420)
+        IfCondition LessThan(fd, 0) ThenBlock: {
+            SQL.Fail("io")
+            ReturnValue(0)
+        }
+        SQLL.fd = fd
+        SQLL.open = 1
+        SQLL.lock = 0
+        IfCondition EqualTo(SQLL.Wait(1), 0) ThenBlock: {
+            SQL.CloseFd()
+            SQL.Fail("database is locked")
+            ReturnValue(0)
+        }
+        hr = SQLL.HotRollback(path)
+        IfCondition NotEqual(hr, 1) ThenBlock: {
+            SQL.CloseFd()
+            IfCondition EqualTo(hr, -1) ThenBlock: { SQL.Fail("database is locked") } ElseBlock: { SQL.Fail("io") }
+            ReturnValue(0)
+        }
+        ok = SQL.LoadFile(path)
+        SQLL.Down(0)
+        IfCondition EqualTo(ok, 0) ThenBlock: {
+            SQL.CloseFd()
+            ReturnValue(0)
+        }
+        ReturnValue(1)
+    }
+}
+
+// Another connection committed since we read the file: read it again.
+// Called at the start of SQL.Exec, outside a transaction, holding a lock.
+Function.SQL.Reload {
+    Output: Integer
+    Body: {
+        path = SQLS.dbpath
+        ok = SQL.LoadFile(path)
+        IfCondition EqualTo(ok, 0) ThenBlock: {
+            SQLS.dbpath = path
+            ReturnValue(0)
+        }
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.CloseDB {
+    Body: {
+        IfCondition NotEqual(SQLS.txn, 0) ThenBlock: { SQL.SnapRestore() }
+        SQL.FreeUndo()
+        SQL.CloseFd()
+        SQLS.dbpath = 0
+        SQLS.txn = 0
+        SQLS.loading = 0
+        SQLS.utbl = 0
+        SQLS.ulist = 0
+    }
+}

@@ -1,0 +1,1889 @@
+// Library.SQLDelta.ailang — commit by editing the live page image in place.
+//
+// Every row write records (table, rowid, row before the first change since
+// the last commit) in a touch log (SQL.Touch). When the page image is live
+// (it equals the file), a commit applies only those rows: it removes the old
+// table cell and index entries and inserts the new ones with real B-tree
+// edits, so the cost follows the rows changed, not the database size.
+// Splits follow SQLite's shape: a full node splits into siblings, the parent
+// takes the dividers, and a root that splits keeps its page number (its
+// cells move to new children). An emptied non-root page leaves its parent
+// (an index separator it held is inserted again) and goes on the freelist,
+// together with the overflow chains of removed cells. New pages come from
+// the freelist first. Only the pages touched are journalled and written.
+// Anything unexpected (corrupt page, duplicate key, autovacuum file, reserved
+// bytes) returns 0 and the caller falls back to the full rebuild.
+// Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering. SCSL.
+
+LibraryImport.Arena
+LibraryImport.Array
+LibraryImport.Hash
+LibraryImport.SQLiteSQL.SQLBtree
+
+FixedPool.SQLD {
+    "ppn": Initialize=0, CanChange=True
+    "pix": Initialize=0, CanChange=True
+    "dmap": Initialize=0, CanChange=True
+    "dcap": Initialize=0, CanChange=True
+    "dlist": Initialize=0, CanChange=True
+    "root": Initialize=0, CanChange=True
+    "rright": Initialize=0, CanChange=True
+    "rflag": Initialize=0, CanChange=True
+    "kvals": Initialize=0, CanChange=True
+    "krid": Initialize=0, CanChange=True
+    "kdesc": Initialize=0, CanChange=True
+    "kcoll": Initialize=0, CanChange=True
+    "found": Initialize=0, CanChange=True
+    "sv": Initialize=0, CanChange=True
+    "stxt": Initialize=0, CanChange=True
+    "stcap": Initialize=0, CanChange=True
+    "spay": Initialize=0, CanChange=True
+    "spcap": Initialize=0, CanChange=True
+    "log": Initialize=0, CanChange=True
+    "lord": Initialize=0, CanChange=True
+    "kbuf": Initialize=0, CanChange=True
+    "unsorted": Initialize=0, CanChange=True
+    "ctbl": Initialize=0, CanChange=True
+    "cidx": Initialize=0, CanChange=True
+    "ctemp": Initialize=0, CanChange=True
+    "temps": Initialize=0, CanChange=True
+    "mtemp": Initialize=0, CanChange=True
+    "ndelta": Initialize=0, CanChange=True
+    "nfull": Initialize=0, CanChange=True
+}
+
+Function.SQLD.Init {
+    Body: {
+        IfCondition EqualTo(SQLD.sv, 0) ThenBlock: {
+            SQLD.sv = Allocate(32)
+            MemorySet(SQLD.sv, 0, 32)
+            SQLD.kbuf = Allocate(1024)
+            SQLD.ppn = Array.Create(16)
+            SQLD.pix = Array.Create(16)
+            SQLD.dlist = Array.Create(64)
+            SQLD.stxt = Allocate(256)
+            SQLD.stcap = 256
+            SQLD.spay = Allocate(4096)
+            SQLD.spcap = 4096
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dirty set
+
+Function.SQLD.Mark {
+    Input: pn: Integer
+    Body: {
+        IfCondition GreaterEqual(pn, SQLD.dcap) ThenBlock: {
+            ncap = Multiply(Add(pn, 64), 2)
+            nm = Allocate(ncap)
+            MemorySet(nm, 0, ncap)
+            IfCondition NotEqual(SQLD.dmap, 0) ThenBlock: {
+                MemoryCopy(nm, SQLD.dmap, SQLD.dcap)
+                Deallocate(SQLD.dmap, SQLD.dcap)
+            }
+            SQLD.dmap = nm
+            SQLD.dcap = ncap
+        }
+        IfCondition EqualTo(RDMEM_8(SQLD.dmap, pn), 0) ThenBlock: {
+            WRMEM_8(SQLD.dmap, pn, 1)
+            Array.Push(SQLD.dlist, pn)
+        }
+    }
+}
+
+Function.SQLD.DirtyReset {
+    Body: {
+        i = 0
+        n = Array.Size(SQLD.dlist)
+        WhileLoop LessThan(i, n) {
+            WRMEM_8(SQLD.dmap, Array.Get(SQLD.dlist, i), 0)
+            i = Add(i, 1)
+        }
+        Array.Clear(SQLD.dlist)
+    }
+}
+
+// ---------------------------------------------------------------- cell blobs
+// A blob is [len:8][bytes]. Cells are kept in their on-page form.
+
+Function.SQLD.Blob {
+    Input: src: Address
+    Input: n: Integer
+    Output: Address
+    Body: {
+        b = Allocate(Add(n, 16))
+        MemorySet(b, 0, Add(n, 16))
+        WRMEM_64(b, n)
+        IfCondition And(GreaterThan(n, 0), NotEqual(src, 0)) ThenBlock: { MemoryCopy(Add(b, 8), src, n) }
+        ReturnValue(b)
+    }
+}
+
+Function.SQLD.BLen {
+    Input: b: Address
+    Output: Integer
+    Body: { ReturnValue(RDMEM_64(b)) }
+}
+
+Function.SQLD.BData {
+    Input: b: Address
+    Output: Address
+    Body: { ReturnValue(Add(b, 8)) }
+}
+
+Function.SQLD.BFree {
+    Input: b: Address
+    Body: {
+        IfCondition NotEqual(b, 0) ThenBlock: { Deallocate(b, Add(RDMEM_64(b), 16)) }
+    }
+}
+
+Function.SQLD.FreeCells {
+    Input: cells: Address
+    Body: {
+        IfCondition EqualTo(cells, 0) ThenBlock: { ReturnValue(0) }
+        i = 0
+        n = Array.Size(cells)
+        WhileLoop LessThan(i, n) {
+            SQLD.BFree(Array.Get(cells, i))
+            i = Add(i, 1)
+        }
+        Array.Destroy(cells)
+    }
+}
+
+// Interior cell for a table: child page, then the key varint.
+Function.SQLD.IntCell {
+    Input: child: Integer
+    Input: key: Integer
+    Output: Address
+    Body: {
+        n = Add(4, SQLF.VarLen(key))
+        b = SQLD.Blob(0, n)
+        d = Add(b, 8)
+        SQLF.PutBE32(d, 0, child)
+        SQLF.VarPut(d, 4, key)
+        ReturnValue(b)
+    }
+}
+
+// Index leaf cell -> index interior cell with the given left child.
+Function.SQLD.Prefix {
+    Input: child: Integer
+    Input: leafb: Address
+    Output: Address
+    Body: {
+        n = RDMEM_64(leafb)
+        b = SQLD.Blob(0, Add(n, 4))
+        d = Add(b, 8)
+        SQLF.PutBE32(d, 0, child)
+        MemoryCopy(Add(d, 4), Add(leafb, 8), n)
+        ReturnValue(b)
+    }
+}
+
+// Index interior cell -> index leaf cell.
+Function.SQLD.Strip {
+    Input: intb: Address
+    Output: Address
+    Body: {
+        n = Subtract(RDMEM_64(intb), 4)
+        ReturnValue(SQLD.Blob(Add(intb, 12), n))
+    }
+}
+
+// Bytes a cell occupies on the page (SQLite's minimum of 4 included).
+Function.SQLD.CellSize {
+    Input: p: Address
+    Input: at: Integer
+    Input: flag: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(flag, 5) ThenBlock: {
+            SQLF.VarGet(p, Add(at, 4))
+            ReturnValue(Subtract(SQLF.vnext, at))
+        }
+        start = at
+        IfCondition EqualTo(flag, 2) ThenBlock: { start = Add(at, 4) }
+        plen = SQLF.VarGet(p, start)
+        q = SQLF.vnext
+        loc = 0
+        IfCondition EqualTo(flag, 13) ThenBlock: {
+            SQLF.VarGet(p, q)
+            q = SQLF.vnext
+            loc = SQLF.Local(plen)
+        } ElseBlock: {
+            loc = SQLF.IdxLocal(plen)
+        }
+        sz = Add(Subtract(q, at), loc)
+        IfCondition LessThan(loc, plen) ThenBlock: { sz = Add(sz, 4) }
+        IfCondition LessThan(sz, 4) ThenBlock: { sz = 4 }
+        ReturnValue(sz)
+    }
+}
+
+Function.SQLD.HdrSize {
+    Input: flag: Integer
+    Output: Integer
+    Body: {
+        IfCondition Or(EqualTo(flag, 5), EqualTo(flag, 2)) ThenBlock: { ReturnValue(12) }
+        ReturnValue(8)
+    }
+}
+
+Function.SQLD.ReadCells {
+    Input: pn: Integer
+    Output: Address
+    Body: {
+        page = SQLF.Page(pn)
+        flag = RDMEM_8(page, 0)
+        SQLD.rflag = flag
+        hs = SQLD.HdrSize(flag)
+        SQLD.rright = 0
+        IfCondition EqualTo(hs, 12) ThenBlock: { SQLD.rright = SQLF.Be32(page, 8) }
+        n = SQLF.Be16(page, 3)
+        cells = Array.Create(Add(n, 4))
+        i = 0
+        WhileLoop LessThan(i, n) {
+            at = SQLF.Be16(page, Add(hs, Multiply(i, 2)))
+            sz = SQLD.CellSize(page, at, flag)
+            IfCondition GreaterThan(Add(at, sz), SQLF.ps) ThenBlock: { sz = Subtract(SQLF.ps, at) }
+            Array.Push(cells, SQLD.Blob(Add(page, at), sz))
+            i = Add(i, 1)
+        }
+        ReturnValue(cells)
+    }
+}
+
+// Lay a node out afresh (no freeblocks, no fragments). 0 when it does not fit.
+Function.SQLD.WriteNode {
+    Input: pn: Integer
+    Input: flag: Integer
+    Input: cells: Address
+    Input: right: Integer
+    Output: Integer
+    Body: {
+        hs = SQLD.HdrSize(flag)
+        n = Array.Size(cells)
+        tot = Add(hs, Multiply(n, 2))
+        i = 0
+        WhileLoop LessThan(i, n) {
+            l = RDMEM_64(Array.Get(cells, i))
+            IfCondition LessThan(l, 4) ThenBlock: { l = 4 }
+            tot = Add(tot, l)
+            i = Add(i, 1)
+        }
+        IfCondition GreaterThan(tot, SQLF.usable) ThenBlock: { ReturnValue(0) }
+        page = SQLF.Page(pn)
+        SQLD.Mark(pn)
+        MemorySet(page, 0, SQLF.ps)
+        WRMEM_8(page, 0, flag)
+        SQLF.PutBE16(page, 3, n)
+        ptr = SQLF.usable
+        i = 0
+        WhileLoop LessThan(i, n) {
+            b = Array.Get(cells, i)
+            l = RDMEM_64(b)
+            sp = l
+            IfCondition LessThan(sp, 4) ThenBlock: { sp = 4 }
+            ptr = Subtract(ptr, sp)
+            MemoryCopy(Add(page, ptr), Add(b, 8), l)
+            SQLF.PutBE16(page, Add(hs, Multiply(i, 2)), ptr)
+            i = Add(i, 1)
+        }
+        cs = ptr
+        IfCondition GreaterEqual(cs, 65536) ThenBlock: { cs = 0 }
+        SQLF.PutBE16(page, 5, cs)
+        IfCondition EqualTo(hs, 12) ThenBlock: { SQLF.PutBE32(page, 8, right) }
+        ReturnValue(1)
+    }
+}
+
+// Put a cell into the gap of a page without re-laying it. 0 when no room.
+Function.SQLD.InsertFast {
+    Input: pn: Integer
+    Input: pos: Integer
+    Input: b: Address
+    Output: Integer
+    Body: {
+        page = SQLF.Page(pn)
+        flag = RDMEM_8(page, 0)
+        hs = SQLD.HdrSize(flag)
+        n = SQLF.Be16(page, 3)
+        cs = SQLF.Coff(page, 0)
+        l = RDMEM_64(b)
+        sp = l
+        IfCondition LessThan(sp, 4) ThenBlock: { sp = 4 }
+        gap = Subtract(cs, Add(hs, Multiply(n, 2)))
+        IfCondition LessThan(gap, Add(sp, 2)) ThenBlock: { ReturnValue(0) }
+        at = Subtract(cs, sp)
+        SQLD.Mark(pn)
+        MemorySet(Add(page, at), 0, sp)
+        MemoryCopy(Add(page, at), Add(b, 8), l)
+        i = n
+        WhileLoop GreaterThan(i, pos) {
+            v = SQLF.Be16(page, Add(hs, Multiply(Subtract(i, 1), 2)))
+            SQLF.PutBE16(page, Add(hs, Multiply(i, 2)), v)
+            i = Subtract(i, 1)
+        }
+        SQLF.PutBE16(page, Add(hs, Multiply(pos, 2)), at)
+        SQLF.PutBE16(page, 3, Add(n, 1))
+        SQLF.PutBE16(page, 5, at)
+        ReturnValue(1)
+    }
+}
+
+// ---------------------------------------------------------------- freelist
+
+Function.SQLD.NewPage {
+    Output: Integer
+    Body: {
+        p1 = SQLF.Page(1)
+        cnt = SQLF.Be32(p1, 36)
+        trunk = SQLF.Be32(p1, 32)
+        IfCondition And(GreaterThan(cnt, 0), GreaterThan(trunk, 1)) ThenBlock: {
+            IfCondition GreaterThan(trunk, SQLF.npages) ThenBlock: { ReturnValue(0) }
+            tp = SQLF.Page(trunk)
+            nl = SQLF.Be32(tp, 4)
+            pn = 0
+            IfCondition GreaterThan(nl, 0) ThenBlock: {
+                pn = SQLF.Be32(tp, Add(8, Multiply(Subtract(nl, 1), 4)))
+                SQLF.PutBE32(tp, 4, Subtract(nl, 1))
+                SQLD.Mark(trunk)
+            } ElseBlock: {
+                pn = trunk
+                SQLF.PutBE32(p1, 32, SQLF.Be32(tp, 0))
+            }
+            IfCondition Or(LessEqual(pn, 1), GreaterThan(pn, SQLF.npages)) ThenBlock: { ReturnValue(0) }
+            SQLF.PutBE32(p1, 36, Subtract(cnt, 1))
+            SQLD.Mark(1)
+            MemorySet(SQLF.Page(pn), 0, SQLF.ps)
+            SQLD.Mark(pn)
+            ReturnValue(pn)
+        }
+        pn2 = SQLF.Alloc()
+        IfCondition EqualTo(pn2, 0) ThenBlock: { ReturnValue(0) }
+        SQLD.Mark(pn2)
+        ReturnValue(pn2)
+    }
+}
+
+Function.SQLD.FreePage {
+    Input: pn: Integer
+    Body: {
+        IfCondition Or(LessEqual(pn, 1), GreaterThan(pn, SQLF.npages)) ThenBlock: { ReturnValue(0) }
+        p1 = SQLF.Page(1)
+        cnt = SQLF.Be32(p1, 36)
+        trunk = SQLF.Be32(p1, 32)
+        maxl = Subtract(Divide(SQLF.usable, 4), 8)
+        SQLD.Mark(1)
+        IfCondition GreaterThan(trunk, 1) ThenBlock: {
+            IfCondition LessEqual(trunk, SQLF.npages) ThenBlock: {
+                tp = SQLF.Page(trunk)
+                nl = SQLF.Be32(tp, 4)
+                IfCondition LessThan(nl, maxl) ThenBlock: {
+                    SQLF.PutBE32(tp, Add(8, Multiply(nl, 4)), pn)
+                    SQLF.PutBE32(tp, 4, Add(nl, 1))
+                    SQLD.Mark(trunk)
+                    SQLF.PutBE32(p1, 36, Add(cnt, 1))
+                    ReturnValue(1)
+                }
+            }
+        }
+        pg = SQLF.Page(pn)
+        MemorySet(pg, 0, SQLF.ps)
+        SQLF.PutBE32(pg, 0, trunk)
+        SQLF.PutBE32(pg, 4, 0)
+        SQLD.Mark(pn)
+        SQLF.PutBE32(p1, 32, pn)
+        SQLF.PutBE32(p1, 36, Add(cnt, 1))
+        ReturnValue(1)
+    }
+}
+
+// Write the part of a payload past the local bytes to overflow pages.
+Function.SQLD.WriteOvf {
+    Input: pay: Address
+    Input: plen: Integer
+    Input: loc: Integer
+    Output: Integer
+    Body: {
+        rest = Subtract(plen, loc)
+        first = 0
+        prev = 0
+        off = loc
+        span = Subtract(SQLF.usable, 4)
+        WhileLoop GreaterThan(rest, 0) {
+            pn = SQLD.NewPage()
+            IfCondition EqualTo(pn, 0) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(first, 0) ThenBlock: { first = pn }
+            IfCondition NotEqual(prev, 0) ThenBlock: { SQLF.PutBE32(SQLF.Page(prev), 0, pn) }
+            take = span
+            IfCondition LessThan(rest, take) ThenBlock: { take = rest }
+            MemoryCopy(Add(SQLF.Page(pn), 4), Add(pay, off), take)
+            off = Add(off, take)
+            rest = Subtract(rest, take)
+            prev = pn
+        }
+        ReturnValue(first)
+    }
+}
+
+// Free the overflow chain of a leaf-form cell (table leaf or index entry).
+Function.SQLD.FreeOvf {
+    Input: d: Address
+    Input: flag: Integer
+    Body: {
+        plen = SQLF.VarGet(d, 0)
+        q = SQLF.vnext
+        loc = 0
+        IfCondition EqualTo(flag, 13) ThenBlock: {
+            SQLF.VarGet(d, q)
+            q = SQLF.vnext
+            loc = SQLF.Local(plen)
+        } ElseBlock: {
+            loc = SQLF.IdxLocal(plen)
+        }
+        IfCondition GreaterEqual(loc, plen) ThenBlock: { ReturnValue(0) }
+        ov = SQLF.Be32(d, Add(q, loc))
+        rest = Subtract(plen, loc)
+        span = Subtract(SQLF.usable, 4)
+        WhileLoop And(GreaterThan(rest, 0), GreaterThan(ov, 1)) {
+            IfCondition GreaterThan(ov, SQLF.npages) ThenBlock: { ReturnValue(0) }
+            nx = SQLF.Be32(SQLF.Page(ov), 0)
+            SQLD.FreePage(ov)
+            ov = nx
+            rest = Subtract(rest, span)
+        }
+    }
+}
+
+// Leaf-form cell for a payload: table leaf (flag 13, with rowid) or index.
+Function.SQLD.MakeCell {
+    Input: flag: Integer
+    Input: pay: Address
+    Input: plen: Integer
+    Input: rid: Integer
+    Output: Address
+    Body: {
+        loc = 0
+        pre = SQLF.VarLen(plen)
+        IfCondition EqualTo(flag, 13) ThenBlock: {
+            loc = SQLF.Local(plen)
+            pre = Add(pre, SQLF.VarLen(rid))
+        } ElseBlock: {
+            loc = SQLF.IdxLocal(plen)
+        }
+        ovf = 0
+        IfCondition LessThan(loc, plen) ThenBlock: {
+            ovf = SQLD.WriteOvf(pay, plen, loc)
+            IfCondition EqualTo(ovf, 0) ThenBlock: { ReturnValue(0) }
+        }
+        len = Add(pre, loc)
+        IfCondition NotEqual(ovf, 0) ThenBlock: { len = Add(len, 4) }
+        b = SQLD.Blob(0, len)
+        d = Add(b, 8)
+        o = SQLF.VarPut(d, 0, plen)
+        IfCondition EqualTo(flag, 13) ThenBlock: { o = Add(o, SQLF.VarPut(d, o, rid)) }
+        IfCondition GreaterThan(loc, 0) ThenBlock: { MemoryCopy(Add(d, o), pay, loc) }
+        IfCondition NotEqual(ovf, 0) ThenBlock: { SQLF.PutBE32(d, Add(o, loc), ovf) }
+        ReturnValue(b)
+    }
+}
+
+// ---------------------------------------------------------------- keys
+
+Function.SQLD.TKey {
+    Input: page: Address
+    Input: hs: Integer
+    Input: flag: Integer
+    Input: i: Integer
+    Output: Integer
+    Body: {
+        at = SQLF.Be16(page, Add(hs, Multiply(i, 2)))
+        IfCondition EqualTo(flag, 13) ThenBlock: {
+            SQLF.VarGet(page, at)
+            ReturnValue(SQLF.VarGet(page, SQLF.vnext))
+        }
+        ReturnValue(SQLF.VarGet(page, Add(at, 4)))
+    }
+}
+
+// First cell whose key is >= rid.
+Function.SQLD.TSearch {
+    Input: page: Address
+    Input: hs: Integer
+    Input: flag: Integer
+    Input: n: Integer
+    Input: rid: Integer
+    Output: Integer
+    Body: {
+        lo = 0
+        hi = n
+        WhileLoop LessThan(lo, hi) {
+            mid = Divide(Add(lo, hi), 2)
+            k = SQLD.TKey(page, hs, flag, mid)
+            IfCondition LessThan(k, rid) ThenBlock: { lo = Add(mid, 1) } ElseBlock: { hi = mid }
+        }
+        ReturnValue(lo)
+    }
+}
+
+Function.SQLD.Need {
+    Input: n: Integer
+    Body: {
+        IfCondition GreaterThan(Add(n, 1), SQLD.spcap) ThenBlock: {
+            Deallocate(SQLD.spay, SQLD.spcap)
+            cap = Multiply(Add(n, 1), 2)
+            SQLD.spay = Allocate(cap)
+            SQLD.spcap = cap
+        }
+    }
+}
+
+// Whole payload of an index entry whose local part starts at base+q.
+Function.SQLD.Gather {
+    Input: base: Address
+    Input: q: Integer
+    Input: plen: Integer
+    Input: loc: Integer
+    Output: Address
+    Body: {
+        SQLD.Need(plen)
+        buf = SQLD.spay
+        MemoryCopy(buf, Add(base, q), loc)
+        ov = SQLF.Be32(base, Add(q, loc))
+        off = loc
+        span = Subtract(SQLF.usable, 4)
+        WhileLoop And(LessThan(off, plen), GreaterThan(ov, 1)) {
+            IfCondition GreaterThan(ov, SQLF.npages) ThenBlock: { ReturnValue(buf) }
+            pg = SQLF.Page(ov)
+            take = span
+            left = Subtract(plen, off)
+            IfCondition LessThan(left, take) ThenBlock: { take = left }
+            MemoryCopy(Add(buf, off), Add(pg, 4), take)
+            off = Add(off, take)
+            ov = SQLF.Be32(pg, 0)
+        }
+        ReturnValue(buf)
+    }
+}
+
+// A value view of one stored field (no allocation; valid until next call).
+Function.SQLD.SVal {
+    Input: pay: Address
+    Input: off: Integer
+    Input: st: Integer
+    Output: Address
+    Body: {
+        v = SQLD.sv
+        MemorySet(v, 0, 24)
+        IfCondition EqualTo(st, 0) ThenBlock: {
+            WRMEM_64(v, SQLV.NULL)
+            ReturnValue(v)
+        }
+        IfCondition And(GreaterEqual(st, 1), LessEqual(st, 6)) ThenBlock: {
+            WRMEM_64(v, SQLV.INT)
+            WRMEM_64(v, 8, SQLF.BeGet(pay, off, SQLF.SerSize(st)))
+            ReturnValue(v)
+        }
+        IfCondition EqualTo(st, 7) ThenBlock: {
+            WRMEM_64(v, SQLV.REAL)
+            WRMEM_64(v, 8, SQLF.BeGet(pay, off, 8))
+            ReturnValue(v)
+        }
+        IfCondition EqualTo(st, 8) ThenBlock: {
+            WRMEM_64(v, SQLV.INT)
+            ReturnValue(v)
+        }
+        IfCondition EqualTo(st, 9) ThenBlock: {
+            WRMEM_64(v, SQLV.INT)
+            WRMEM_64(v, 8, 1)
+            ReturnValue(v)
+        }
+        n = SQLF.SerSize(st)
+        IfCondition EqualTo(Modulo(st, 2), 0) ThenBlock: {
+            WRMEM_64(v, SQLV.BLOB)
+            WRMEM_64(v, 8, n)
+            WRMEM_64(v, 16, Add(pay, off))
+            ReturnValue(v)
+        }
+        IfCondition GreaterThan(Add(n, 1), SQLD.stcap) ThenBlock: {
+            Deallocate(SQLD.stxt, SQLD.stcap)
+            SQLD.stcap = Multiply(Add(n, 1), 2)
+            SQLD.stxt = Allocate(SQLD.stcap)
+        }
+        IfCondition GreaterThan(n, 0) ThenBlock: { MemoryCopy(SQLD.stxt, Add(pay, off), n) }
+        WRMEM_8(SQLD.stxt, n, 0)
+        WRMEM_64(v, SQLV.TEXT)
+        WRMEM_64(v, 8, StringLength(SQLD.stxt))
+        WRMEM_64(v, 16, SQLD.stxt)
+        ReturnValue(v)
+    }
+}
+
+// Compare the probe key (SQLD.kvals, SQLD.krid) with a stored index record.
+Function.SQLD.CmpRec {
+    Input: pay: Address
+    Input: plen: Integer
+    Output: Integer
+    Body: {
+        hs = SQLF.VarGet(pay, 0)
+        at = SQLF.vnext
+        body = hs
+        n = Array.Size(SQLD.kvals)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            IfCondition GreaterEqual(at, hs) ThenBlock: { ReturnValue(1) }
+            st = SQLF.VarGet(pay, at)
+            at = SQLF.vnext
+            v = SQLD.SVal(pay, body, st)
+            body = Add(body, SQLF.SerSize(st))
+            coll = Array.Get(SQLD.kcoll, i)
+            d = SQL.IdxCmp(Array.Get(SQLD.kvals, i), v, coll)
+            IfCondition NotEqual(SQLD.kdesc, 0) ThenBlock: {
+                IfCondition EqualTo(Array.Get(SQLD.kdesc, i), 1) ThenBlock: { d = Subtract(0, d) }
+            }
+            IfCondition LessThan(d, 0) ThenBlock: { ReturnValue(-1) }
+            IfCondition GreaterThan(d, 0) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 1)
+        }
+        IfCondition GreaterEqual(at, hs) ThenBlock: { ReturnValue(1) }
+        st2 = SQLF.VarGet(pay, at)
+        r = 0
+        IfCondition EqualTo(st2, 9) ThenBlock: { r = 1 }
+        IfCondition And(GreaterEqual(st2, 1), LessEqual(st2, 6)) ThenBlock: { r = SQLF.BeGet(pay, body, SQLF.SerSize(st2)) }
+        IfCondition LessThan(SQLD.krid, r) ThenBlock: { ReturnValue(-1) }
+        IfCondition GreaterThan(SQLD.krid, r) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLD.CmpCell {
+    Input: page: Address
+    Input: hs: Integer
+    Input: flag: Integer
+    Input: i: Integer
+    Output: Integer
+    Body: {
+        at = SQLF.Be16(page, Add(hs, Multiply(i, 2)))
+        start = at
+        IfCondition EqualTo(flag, 2) ThenBlock: { start = Add(at, 4) }
+        plen = SQLF.VarGet(page, start)
+        q = SQLF.vnext
+        loc = SQLF.IdxLocal(plen)
+        pay = Add(page, q)
+        IfCondition LessThan(loc, plen) ThenBlock: { pay = SQLD.Gather(page, q, plen, loc) }
+        ReturnValue(SQLD.CmpRec(pay, plen))
+    }
+}
+
+// First entry greater than the probe; SQLD.found = 1 on an exact match.
+Function.SQLD.ISearch {
+    Input: page: Address
+    Input: hs: Integer
+    Input: flag: Integer
+    Input: n: Integer
+    Output: Integer
+    Body: {
+        SQLD.found = 0
+        lo = 0
+        hi = n
+        WhileLoop LessThan(lo, hi) {
+            mid = Divide(Add(lo, hi), 2)
+            c = SQLD.CmpCell(page, hs, flag, mid)
+            IfCondition EqualTo(c, 0) ThenBlock: {
+                SQLD.found = 1
+                ReturnValue(mid)
+            }
+            IfCondition LessThan(c, 0) ThenBlock: { hi = mid } ElseBlock: { lo = Add(mid, 1) }
+        }
+        ReturnValue(lo)
+    }
+}
+
+// Probe key from a leaf-form index cell (decoded onto the heap).
+Function.SQLD.KeyFromCell {
+    Input: b: Address
+    Output: Integer
+    Body: {
+        d = Add(b, 8)
+        plen = SQLF.VarGet(d, 0)
+        q = SQLF.vnext
+        loc = SQLF.IdxLocal(plen)
+        pay = Add(d, q)
+        IfCondition LessThan(loc, plen) ThenBlock: { pay = SQLD.Gather(d, q, plen, loc) }
+        vals = SQL.DecodePlain(pay, plen)
+        n = Array.Size(vals)
+        IfCondition LessThan(n, 1) ThenBlock: { ReturnValue(0) }
+        last = Array.Get(vals, Subtract(n, 1))
+        SQLD.krid = SQL.VBits(last)
+        Array.Pop(vals)
+        SQLD.kvals = vals
+        ReturnValue(1)
+    }
+}
+
+// ---------------------------------------------------------------- insert
+
+Function.SQLD.Child {
+    Input: page: Address
+    Input: pos: Integer
+    Output: Integer
+    Body: {
+        n = SQLF.Be16(page, 3)
+        IfCondition LessThan(pos, n) ThenBlock: {
+            at = SQLF.Be16(page, Add(12, Multiply(pos, 2)))
+            ReturnValue(SQLF.Be32(page, at))
+        }
+        ReturnValue(SQLF.Be32(page, 8))
+    }
+}
+
+// 1 when the path down to depth always took the right-most pointer.
+Function.SQLD.Rightmost {
+    Input: depth: Integer
+    Output: Integer
+    Body: {
+        d = 0
+        WhileLoop LessThan(d, depth) {
+            pg = SQLF.Page(Array.Get(SQLD.ppn, d))
+            IfCondition NotEqual(Array.Get(SQLD.pix, d), SQLF.Be16(pg, 3)) ThenBlock: { ReturnValue(0) }
+            d = Add(d, 1)
+        }
+        ReturnValue(1)
+    }
+}
+
+Function.SQLD.CellsSize {
+    Input: cells: Address
+    Input: from: Integer
+    Input: upto: Integer
+    Output: Integer
+    Body: {
+        t = 0
+        i = from
+        WhileLoop LessThan(i, upto) {
+            l = RDMEM_64(Array.Get(cells, i))
+            IfCondition LessThan(l, 4) ThenBlock: { l = 4 }
+            t = Add(t, Add(l, 2))
+            i = Add(i, 1)
+        }
+        ReturnValue(t)
+    }
+}
+
+Function.SQLD.Slice {
+    Input: cells: Address
+    Input: from: Integer
+    Input: upto: Integer
+    Output: Address
+    Body: {
+        a = Array.Create(Add(Subtract(upto, from), 2))
+        i = from
+        WhileLoop LessThan(i, upto) {
+            Array.Push(a, Array.Get(cells, i))
+            i = Add(i, 1)
+        }
+        ReturnValue(a)
+    }
+}
+
+// Split an overfull cell list into page-sized runs. For every node type but
+// a table leaf, each run but the last gives up its last cell as divider, so
+// it needs two cells. nold > 0: the cells from nold on are new and at the
+// right edge of the tree, so the old cells stay together (SQLite's quick
+// balance) and sequential inserts fill pages.
+Function.SQLD.Split {
+    Input: cells: Address
+    Input: flag: Integer
+    Input: nold: Integer
+    Output: Address
+    Body: {
+        n = Array.Size(cells)
+        cap = Subtract(SQLF.usable, SQLD.HdrSize(flag))
+        sepk = 1
+        IfCondition EqualTo(flag, 13) ThenBlock: { sepk = 0 }
+        IfCondition And(GreaterThan(nold, Add(sepk, 0)), LessThan(nold, n)) ThenBlock: {
+            a = SQLD.CellsSize(cells, 0, nold)
+            b = SQLD.CellsSize(cells, nold, n)
+            IfCondition And(LessEqual(a, cap), LessEqual(b, cap)) ThenBlock: {
+                IfCondition GreaterEqual(nold, Add(1, sepk)) ThenBlock: {
+                    out = Array.Create(2)
+                    Array.Push(out, SQLD.Slice(cells, 0, nold))
+                    Array.Push(out, SQLD.Slice(cells, nold, n))
+                    ReturnValue(out)
+                }
+            }
+        }
+        total = SQLD.CellsSize(cells, 0, n)
+        k = 2
+        WhileLoop LessEqual(k, 16) {
+            target = Divide(total, k)
+            out2 = Array.Create(4)
+            cur = Array.Create(8)
+            bsz = 0
+            i = 0
+            WhileLoop LessThan(i, n) {
+                c = Array.Get(cells, i)
+                s = RDMEM_64(c)
+                IfCondition LessThan(s, 4) ThenBlock: { s = 4 }
+                s = Add(s, 2)
+                close = 0
+                IfCondition GreaterThan(Array.Size(cur), 0) ThenBlock: {
+                    IfCondition GreaterThan(Add(bsz, s), cap) ThenBlock: { close = 1 }
+                    IfCondition And(GreaterEqual(bsz, target), LessThan(Array.Size(out2), Subtract(k, 1))) ThenBlock: { close = 1 }
+                }
+                IfCondition EqualTo(close, 1) ThenBlock: {
+                    Array.Push(out2, cur)
+                    cur = Array.Create(8)
+                    bsz = 0
+                }
+                Array.Push(cur, c)
+                bsz = Add(bsz, s)
+                i = Add(i, 1)
+            }
+            Array.Push(out2, cur)
+            good = 1
+            m = Array.Size(out2)
+            IfCondition LessThan(m, 2) ThenBlock: { good = 0 }
+            j = 0
+            WhileLoop LessThan(j, m) {
+                ch = Array.Get(out2, j)
+                need = 1
+                IfCondition LessThan(j, Subtract(m, 1)) ThenBlock: { need = Add(1, sepk) }
+                IfCondition LessThan(Array.Size(ch), need) ThenBlock: { good = 0 }
+                j = Add(j, 1)
+            }
+            IfCondition EqualTo(good, 1) ThenBlock: { ReturnValue(out2) }
+            j = 0
+            WhileLoop LessThan(j, m) {
+                Array.Destroy(Array.Get(out2, j))
+                j = Add(j, 1)
+            }
+            Array.Destroy(out2)
+            k = Add(k, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLD.LeafRid {
+    Input: b: Address
+    Output: Integer
+    Body: {
+        d = Add(b, 8)
+        SQLF.VarGet(d, 0)
+        ReturnValue(SQLF.VarGet(d, SQLF.vnext))
+    }
+}
+
+// The node at path depth must now hold cells (and right, for an interior
+// node). Splits as needed, walking up. Consumes cells.
+Function.SQLD.Balance {
+    Input: depth: Integer
+    Input: flag: Integer
+    Input: cells: Address
+    Input: right: Integer
+    Input: nold: Integer
+    Output: Integer
+    Body: {
+        pn = Array.Get(SQLD.ppn, depth)
+        IfCondition EqualTo(SQLD.WriteNode(pn, flag, cells, right), 1) ThenBlock: {
+            SQLD.FreeCells(cells)
+            ReturnValue(1)
+        }
+        chunks = SQLD.Split(cells, flag, nold)
+        IfCondition EqualTo(chunks, 0) ThenBlock: {
+            SQLD.FreeCells(cells)
+            ReturnValue(0)
+        }
+        Array.Destroy(cells)
+        target = pn
+        IfCondition EqualTo(depth, 0) ThenBlock: {
+            target = SQLD.NewPage()
+            IfCondition EqualTo(target, 0) ThenBlock: { ReturnValue(0) }
+        }
+        intf = 5
+        IfCondition Or(EqualTo(flag, 10), EqualTo(flag, 2)) ThenBlock: { intf = 2 }
+        divs = Array.Create(4)
+        k = Array.Size(chunks)
+        ok = 1
+        j = 0
+        WhileLoop LessThan(j, k) {
+            ch = Array.Get(chunks, j)
+            IfCondition LessThan(j, Subtract(k, 1)) ThenBlock: {
+                pj = SQLD.NewPage()
+                IfCondition EqualTo(pj, 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(flag, 13) ThenBlock: {
+                    IfCondition EqualTo(SQLD.WriteNode(pj, 13, ch, 0), 0) ThenBlock: { ok = 0 }
+                    lastb = Array.Get(ch, Subtract(Array.Size(ch), 1))
+                    Array.Push(divs, SQLD.IntCell(pj, SQLD.LeafRid(lastb)))
+                }
+                IfCondition EqualTo(flag, 5) ThenBlock: {
+                    sep = Array.Pop(ch)
+                    sd = Add(sep, 8)
+                    lc = SQLF.Be32(sd, 0)
+                    key = SQLF.VarGet(sd, 4)
+                    IfCondition EqualTo(SQLD.WriteNode(pj, 5, ch, lc), 0) ThenBlock: { ok = 0 }
+                    Array.Push(divs, SQLD.IntCell(pj, key))
+                    SQLD.BFree(sep)
+                }
+                IfCondition EqualTo(flag, 10) ThenBlock: {
+                    sep2 = Array.Pop(ch)
+                    IfCondition EqualTo(SQLD.WriteNode(pj, 10, ch, 0), 0) ThenBlock: { ok = 0 }
+                    Array.Push(divs, SQLD.Prefix(pj, sep2))
+                    SQLD.BFree(sep2)
+                }
+                IfCondition EqualTo(flag, 2) ThenBlock: {
+                    sep3 = Array.Pop(ch)
+                    sd3 = Add(sep3, 8)
+                    lc3 = SQLF.Be32(sd3, 0)
+                    IfCondition EqualTo(SQLD.WriteNode(pj, 2, ch, lc3), 0) ThenBlock: { ok = 0 }
+                    SQLF.PutBE32(sd3, 0, pj)
+                    Array.Push(divs, sep3)
+                }
+            } ElseBlock: {
+                IfCondition EqualTo(SQLD.WriteNode(target, flag, ch, right), 0) ThenBlock: { ok = 0 }
+            }
+            SQLD.FreeCells(ch)
+            j = Add(j, 1)
+        }
+        Array.Destroy(chunks)
+        IfCondition EqualTo(ok, 0) ThenBlock: {
+            SQLD.FreeCells(divs)
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(depth, 0) ThenBlock: {
+            okr = SQLD.WriteNode(pn, intf, divs, target)
+            SQLD.FreeCells(divs)
+            ReturnValue(okr)
+        }
+        up = Subtract(depth, 1)
+        ppg = Array.Get(SQLD.ppn, up)
+        ppos = Array.Get(SQLD.pix, up)
+        pc = SQLD.ReadCells(ppg)
+        pf = SQLD.rflag
+        pr = SQLD.rright
+        pnold = -1
+        IfCondition EqualTo(ppos, Array.Size(pc)) ThenBlock: {
+            IfCondition EqualTo(SQLD.Rightmost(up), 1) ThenBlock: { pnold = ppos }
+        }
+        m = 0
+        nd = Array.Size(divs)
+        WhileLoop LessThan(m, nd) {
+            Array.Insert(pc, Add(ppos, m), Array.Get(divs, m))
+            m = Add(m, 1)
+        }
+        Array.Destroy(divs)
+        ReturnValue(SQLD.Balance(up, pf, pc, pr, pnold))
+    }
+}
+
+// Insert a leaf-form cell. Table trees key on SQLD.krid; index trees on
+// SQLD.kvals + SQLD.krid. 0 on a duplicate key or a malformed tree.
+Function.SQLD.Insert {
+    Input: root: Integer
+    Input: b: Address
+    Output: Integer
+    Body: {
+        Array.Clear(SQLD.ppn)
+        Array.Clear(SQLD.pix)
+        pn = root
+        depth = 0
+        flag = 0
+        pos = 0
+        n = 0
+        leaf = 0
+        WhileLoop EqualTo(leaf, 0) {
+            IfCondition GreaterEqual(depth, 40) ThenBlock: { ReturnValue(0) }
+            IfCondition Or(LessEqual(pn, 1), GreaterThan(pn, SQLF.npages)) ThenBlock: { ReturnValue(0) }
+            page = SQLF.Page(pn)
+            flag = RDMEM_8(page, 0)
+            n = SQLF.Be16(page, 3)
+            hs = SQLD.HdrSize(flag)
+            IfCondition Or(EqualTo(flag, 13), EqualTo(flag, 5)) ThenBlock: {
+                pos = SQLD.TSearch(page, hs, flag, n, SQLD.krid)
+                IfCondition And(EqualTo(flag, 13), LessThan(pos, n)) ThenBlock: {
+                    IfCondition EqualTo(SQLD.TKey(page, hs, flag, pos), SQLD.krid) ThenBlock: { ReturnValue(0) }
+                }
+            } ElseBlock: {
+                IfCondition Or(EqualTo(flag, 10), EqualTo(flag, 2)) ThenBlock: {
+                    pos = SQLD.ISearch(page, hs, flag, n)
+                    IfCondition EqualTo(SQLD.found, 1) ThenBlock: { ReturnValue(0) }
+                } ElseBlock: {
+                    ReturnValue(0)
+                }
+            }
+            Array.Push(SQLD.ppn, pn)
+            Array.Push(SQLD.pix, pos)
+            IfCondition Or(EqualTo(flag, 13), EqualTo(flag, 10)) ThenBlock: {
+                leaf = 1
+            } ElseBlock: {
+                pn = SQLD.Child(page, pos)
+                depth = Add(depth, 1)
+            }
+        }
+        IfCondition EqualTo(SQLD.InsertFast(pn, pos, b), 1) ThenBlock: { ReturnValue(1) }
+        cells = SQLD.ReadCells(pn)
+        Array.Insert(cells, pos, SQLD.Blob(Add(b, 8), RDMEM_64(b)))
+        nold = -1
+        IfCondition EqualTo(pos, n) ThenBlock: {
+            IfCondition EqualTo(SQLD.Rightmost(depth), 1) ThenBlock: { nold = n }
+        }
+        ReturnValue(SQLD.Balance(depth, flag, cells, 0, nold))
+    }
+}
+
+// ---------------------------------------------------------------- delete
+
+// Copy of an interior cell with its left child replaced.
+Function.SQLD.WithChild {
+    Input: b: Address
+    Input: child: Integer
+    Output: Address
+    Body: {
+        nb = SQLD.Blob(Add(b, 8), RDMEM_64(b))
+        SQLF.PutBE32(Add(nb, 8), 0, child)
+        ReturnValue(nb)
+    }
+}
+
+// Interior node P at path depth dp lost its last cell; its only child is c.
+// Leaves must stay at one depth, so P is not spliced out: the root takes
+// its child's content, any other P merges into a sibling S (the divider
+// between them moves down into S), or, when S is too full for that, P and
+// S share S's cells (a new divider goes up). A merge that empties the
+// parent repeats one level up.
+Function.SQLD.FixEmpty {
+    Input: dp: Integer
+    Input: c: Integer
+    Input: pf: Integer
+    Output: Integer
+    Body: {
+        P = Array.Get(SQLD.ppn, dp)
+        IfCondition Or(LessEqual(c, 1), GreaterThan(c, SQLF.npages)) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(dp, 0) ThenBlock: {
+            MemoryCopy(SQLF.Page(P), SQLF.Page(c), SQLF.ps)
+            SQLD.Mark(P)
+            SQLD.FreePage(c)
+            ReturnValue(1)
+        }
+        G = Array.Get(SQLD.ppn, Subtract(dp, 1))
+        gpos = Array.Get(SQLD.pix, Subtract(dp, 1))
+        gc = SQLD.ReadCells(G)
+        gf = SQLD.rflag
+        gr = SQLD.rright
+        nG = Array.Size(gc)
+        IfCondition EqualTo(nG, 0) ThenBlock: {
+            SQLD.FreeCells(gc)
+            ReturnValue(0)
+        }
+        IfCondition LessThan(gpos, nG) ThenBlock: {
+            D = Array.Get(gc, gpos)
+            S = gr
+            IfCondition LessThan(Add(gpos, 1), nG) ThenBlock: { S = SQLF.Be32(Add(Array.Get(gc, Add(gpos, 1)), 8), 0) }
+            sc = SQLD.ReadCells(S)
+            sf = SQLD.rflag
+            sr = SQLD.rright
+            Array.Insert(sc, 0, SQLD.WithChild(D, c))
+            IfCondition EqualTo(SQLD.WriteNode(S, sf, sc, sr), 1) ThenBlock: {
+                SQLD.FreeCells(sc)
+                SQLD.FreePage(P)
+                Array.Delete(gc, gpos)
+                SQLD.BFree(D)
+                IfCondition EqualTo(Array.Size(gc), 0) ThenBlock: {
+                    SQLD.FreeCells(gc)
+                    ReturnValue(SQLD.FixEmpty(Subtract(dp, 1), S, gf))
+                }
+                okg = SQLD.WriteNode(G, gf, gc, gr)
+                SQLD.FreeCells(gc)
+                ReturnValue(okg)
+            }
+            ch = SQLD.Split(sc, sf, -1)
+            IfCondition EqualTo(ch, 0) ThenBlock: { ReturnValue(0) }
+            IfCondition NotEqual(Array.Size(ch), 2) ThenBlock: { ReturnValue(0) }
+            Array.Destroy(sc)
+            A = Array.Get(ch, 0)
+            B = Array.Get(ch, 1)
+            sep = Array.Pop(A)
+            X = SQLF.Be32(Add(sep, 8), 0)
+            ok1 = SQLD.WriteNode(P, pf, A, X)
+            ok2 = SQLD.WriteNode(S, sf, B, sr)
+            SQLD.FreeCells(A)
+            SQLD.FreeCells(B)
+            Array.Destroy(ch)
+            IfCondition Or(EqualTo(ok1, 0), EqualTo(ok2, 0)) ThenBlock: { ReturnValue(0) }
+            Array.Set(gc, gpos, SQLD.WithChild(sep, P))
+            SQLD.BFree(sep)
+            SQLD.BFree(D)
+            ReturnValue(SQLD.Balance(Subtract(dp, 1), gf, gc, gr, -1))
+        }
+        // P is the parent's right-most child: S is its left neighbour.
+        D2 = Array.Get(gc, Subtract(nG, 1))
+        S2 = SQLF.Be32(Add(D2, 8), 0)
+        sc2 = SQLD.ReadCells(S2)
+        sf2 = SQLD.rflag
+        sr2 = SQLD.rright
+        Array.Push(sc2, SQLD.WithChild(D2, sr2))
+        IfCondition EqualTo(SQLD.WriteNode(S2, sf2, sc2, c), 1) ThenBlock: {
+            SQLD.FreeCells(sc2)
+            SQLD.FreePage(P)
+            Array.Pop(gc)
+            SQLD.BFree(D2)
+            IfCondition EqualTo(Array.Size(gc), 0) ThenBlock: {
+                SQLD.FreeCells(gc)
+                ReturnValue(SQLD.FixEmpty(Subtract(dp, 1), S2, gf))
+            }
+            okg2 = SQLD.WriteNode(G, gf, gc, S2)
+            SQLD.FreeCells(gc)
+            ReturnValue(okg2)
+        }
+        ch2 = SQLD.Split(sc2, sf2, -1)
+        IfCondition EqualTo(ch2, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(Array.Size(ch2), 2) ThenBlock: { ReturnValue(0) }
+        Array.Destroy(sc2)
+        A2 = Array.Get(ch2, 0)
+        B2 = Array.Get(ch2, 1)
+        sep2 = Array.Pop(A2)
+        X2 = SQLF.Be32(Add(sep2, 8), 0)
+        ok3 = SQLD.WriteNode(S2, sf2, A2, X2)
+        ok4 = SQLD.WriteNode(P, pf, B2, c)
+        SQLD.FreeCells(A2)
+        SQLD.FreeCells(B2)
+        Array.Destroy(ch2)
+        IfCondition Or(EqualTo(ok3, 0), EqualTo(ok4, 0)) ThenBlock: { ReturnValue(0) }
+        Array.Set(gc, Subtract(nG, 1), SQLD.WithChild(sep2, S2))
+        SQLD.BFree(sep2)
+        SQLD.BFree(D2)
+        ReturnValue(SQLD.Balance(Subtract(dp, 1), gf, gc, gr, -1))
+    }
+}
+
+// The node at path depth (not the root) became empty: take it out of its
+// parent, free it, and insert again the index separator that pointed at it.
+Function.SQLD.DropChild {
+    Input: depth: Integer
+    Output: Integer
+    Body: {
+        pn = Array.Get(SQLD.ppn, depth)
+        up = Subtract(depth, 1)
+        pp = Array.Get(SQLD.ppn, up)
+        ppos = Array.Get(SQLD.pix, up)
+        SQLD.FreePage(pn)
+        pc = SQLD.ReadCells(pp)
+        pf = SQLD.rflag
+        pr = SQLD.rright
+        np = Array.Size(pc)
+        IfCondition EqualTo(np, 0) ThenBlock: {
+            SQLD.FreeCells(pc)
+            ReturnValue(0)
+        }
+        rem = 0
+        IfCondition LessThan(ppos, np) ThenBlock: {
+            rem = Array.Delete(pc, ppos)
+        } ElseBlock: {
+            rem = Array.Pop(pc)
+            pr = SQLF.Be32(Add(rem, 8), 0)
+        }
+        reins = 0
+        IfCondition EqualTo(pf, 2) ThenBlock: { reins = SQLD.Strip(rem) }
+        SQLD.BFree(rem)
+        IfCondition EqualTo(Array.Size(pc), 0) ThenBlock: {
+            SQLD.FreeCells(pc)
+            IfCondition EqualTo(SQLD.FixEmpty(up, pr, pf), 0) ThenBlock: {
+                SQLD.BFree(reins)
+                ReturnValue(0)
+            }
+        } ElseBlock: {
+            okw = SQLD.WriteNode(pp, pf, pc, pr)
+            SQLD.FreeCells(pc)
+            IfCondition EqualTo(okw, 0) ThenBlock: { ReturnValue(0) }
+        }
+        IfCondition NotEqual(reins, 0) ThenBlock: {
+            IfCondition EqualTo(SQLD.KeyFromCell(reins), 0) ThenBlock: { ReturnValue(0) }
+            okr = SQLD.Insert(SQLD.root, reins)
+            SQLD.BFree(reins)
+            ReturnValue(okr)
+        }
+        ReturnValue(1)
+    }
+}
+
+Function.SQLD.LeafRemove {
+    Input: depth: Integer
+    Input: pos: Integer
+    Input: freeovf: Integer
+    Output: Integer
+    Body: {
+        pn = Array.Get(SQLD.ppn, depth)
+        cells = SQLD.ReadCells(pn)
+        flag = SQLD.rflag
+        IfCondition GreaterEqual(pos, Array.Size(cells)) ThenBlock: {
+            SQLD.FreeCells(cells)
+            ReturnValue(0)
+        }
+        b = Array.Delete(cells, pos)
+        IfCondition EqualTo(freeovf, 1) ThenBlock: { SQLD.FreeOvf(Add(b, 8), flag) }
+        SQLD.BFree(b)
+        IfCondition And(EqualTo(Array.Size(cells), 0), GreaterThan(depth, 0)) ThenBlock: {
+            SQLD.FreeCells(cells)
+            ReturnValue(SQLD.DropChild(depth))
+        }
+        ok = SQLD.WriteNode(pn, flag, cells, 0)
+        SQLD.FreeCells(cells)
+        ReturnValue(ok)
+    }
+}
+
+Function.SQLD.DelTable {
+    Input: root: Integer
+    Input: rid: Integer
+    Output: Integer
+    Body: {
+        Array.Clear(SQLD.ppn)
+        Array.Clear(SQLD.pix)
+        pn = root
+        depth = 0
+        WhileLoop LessThan(depth, 40) {
+            IfCondition Or(LessEqual(pn, 1), GreaterThan(pn, SQLF.npages)) ThenBlock: { ReturnValue(0) }
+            page = SQLF.Page(pn)
+            flag = RDMEM_8(page, 0)
+            n = SQLF.Be16(page, 3)
+            IfCondition EqualTo(flag, 13) ThenBlock: {
+                pos = SQLD.TSearch(page, 8, 13, n, rid)
+                IfCondition GreaterEqual(pos, n) ThenBlock: { ReturnValue(0) }
+                IfCondition NotEqual(SQLD.TKey(page, 8, 13, pos), rid) ThenBlock: { ReturnValue(0) }
+                Array.Push(SQLD.ppn, pn)
+                Array.Push(SQLD.pix, pos)
+                ReturnValue(SQLD.LeafRemove(depth, pos, 1))
+            }
+            IfCondition NotEqual(flag, 5) ThenBlock: { ReturnValue(0) }
+            pos2 = SQLD.TSearch(page, 12, 5, n, rid)
+            Array.Push(SQLD.ppn, pn)
+            Array.Push(SQLD.pix, pos2)
+            pn = SQLD.Child(page, pos2)
+            depth = Add(depth, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// Find the probe entry from the root; the path ends at the node holding it.
+// Returns the depth, or -1.
+Function.SQLD.FindIdx {
+    Input: root: Integer
+    Output: Integer
+    Body: {
+        Array.Clear(SQLD.ppn)
+        Array.Clear(SQLD.pix)
+        pn = root
+        depth = 0
+        WhileLoop LessThan(depth, 40) {
+            IfCondition Or(LessEqual(pn, 1), GreaterThan(pn, SQLF.npages)) ThenBlock: { ReturnValue(-1) }
+            page = SQLF.Page(pn)
+            flag = RDMEM_8(page, 0)
+            IfCondition And(NotEqual(flag, 10), NotEqual(flag, 2)) ThenBlock: { ReturnValue(-1) }
+            n = SQLF.Be16(page, 3)
+            hs = SQLD.HdrSize(flag)
+            pos = SQLD.ISearch(page, hs, flag, n)
+            Array.Push(SQLD.ppn, pn)
+            Array.Push(SQLD.pix, pos)
+            IfCondition EqualTo(SQLD.found, 1) ThenBlock: {
+                SQLD.rflag = flag
+                ReturnValue(depth)
+            }
+            IfCondition EqualTo(flag, 10) ThenBlock: { ReturnValue(-1) }
+            pn = SQLD.Child(page, pos)
+            depth = Add(depth, 1)
+        }
+        ReturnValue(-1)
+    }
+}
+
+// Remove the probe entry (SQLD.kvals, SQLD.krid) from an index tree. An
+// entry on an interior node is replaced by its predecessor, the last entry
+// of the right-most leaf under its left child.
+Function.SQLD.DelIndex {
+    Input: root: Integer
+    Output: Integer
+    Body: {
+        kv = SQLD.kvals
+        kr = SQLD.krid
+        depth = SQLD.FindIdx(root)
+        IfCondition LessThan(depth, 0) ThenBlock: { ReturnValue(0) }
+        pos = Array.Get(SQLD.pix, depth)
+        IfCondition EqualTo(SQLD.rflag, 10) ThenBlock: { ReturnValue(SQLD.LeafRemove(depth, pos, 1)) }
+        pn = SQLD.Child(SQLF.Page(Array.Get(SQLD.ppn, depth)), pos)
+        d = Add(depth, 1)
+        leaf = 0
+        WhileLoop EqualTo(leaf, 0) {
+            IfCondition GreaterEqual(d, 40) ThenBlock: { ReturnValue(0) }
+            IfCondition Or(LessEqual(pn, 1), GreaterThan(pn, SQLF.npages)) ThenBlock: { ReturnValue(0) }
+            page = SQLF.Page(pn)
+            flag = RDMEM_8(page, 0)
+            n = SQLF.Be16(page, 3)
+            Array.Push(SQLD.ppn, pn)
+            IfCondition EqualTo(flag, 10) ThenBlock: {
+                IfCondition LessThan(n, 1) ThenBlock: { ReturnValue(0) }
+                Array.Push(SQLD.pix, Subtract(n, 1))
+                leaf = 1
+            } ElseBlock: {
+                IfCondition NotEqual(flag, 2) ThenBlock: { ReturnValue(0) }
+                Array.Push(SQLD.pix, n)
+                pn = SQLF.Be32(page, 8)
+                d = Add(d, 1)
+            }
+        }
+        lpage = SQLF.Page(pn)
+        ln = SQLF.Be16(lpage, 3)
+        lat = SQLF.Be16(lpage, Add(8, Multiply(Subtract(ln, 1), 2)))
+        pd = SQLD.Blob(Add(lpage, lat), SQLD.CellSize(lpage, lat, 10))
+        IfCondition EqualTo(SQLD.LeafRemove(d, Subtract(ln, 1), 0), 0) ThenBlock: {
+            SQLD.BFree(pd)
+            ReturnValue(0)
+        }
+        SQLD.kvals = kv
+        SQLD.krid = kr
+        d2 = SQLD.FindIdx(root)
+        IfCondition LessThan(d2, 0) ThenBlock: {
+            SQLD.BFree(pd)
+            ReturnValue(0)
+        }
+        pos2 = Array.Get(SQLD.pix, d2)
+        IfCondition EqualTo(SQLD.rflag, 10) ThenBlock: {
+            IfCondition EqualTo(SQLD.LeafRemove(d2, pos2, 1), 0) ThenBlock: {
+                SQLD.BFree(pd)
+                ReturnValue(0)
+            }
+            IfCondition EqualTo(SQLD.KeyFromCell(pd), 0) ThenBlock: { ReturnValue(0) }
+            okr = SQLD.Insert(root, pd)
+            SQLD.BFree(pd)
+            ReturnValue(okr)
+        }
+        node = Array.Get(SQLD.ppn, d2)
+        cells = SQLD.ReadCells(node)
+        nright = SQLD.rright
+        old = Array.Get(cells, pos2)
+        lc = SQLF.Be32(Add(old, 8), 0)
+        SQLD.FreeOvf(Add(old, 12), 10)
+        SQLD.BFree(old)
+        Array.Set(cells, pos2, SQLD.Prefix(lc, pd))
+        SQLD.BFree(pd)
+        ReturnValue(SQLD.Balance(d2, 2, cells, nright, -1))
+    }
+}
+
+// ---------------------------------------------------------------- touch log
+
+Function.SQLD.LogClear {
+    Body: {
+        IfCondition NotEqual(SQLD.lord, 0) ThenBlock: {
+            i = 0
+            n = Array.Size(SQLD.lord)
+            WhileLoop LessThan(i, n) {
+                Deallocate(Array.Get(SQLD.lord, i), 24)
+                i = Add(i, 1)
+            }
+            Array.Destroy(SQLD.lord)
+            SQLD.lord = 0
+        }
+        IfCondition NotEqual(SQLD.log, 0) ThenBlock: {
+            Hash.Destroy(SQLD.log)
+            SQLD.log = 0
+        }
+    }
+}
+
+// Record that a row of tbl with this rowid is about to change; orig is the
+// row as last committed (0: no such row). Only the first touch counts.
+Function.SQL.Touch {
+    Input: tbl: Address
+    Input: rid: Integer
+    Input: orig: Address
+    Body: {
+        IfCondition EqualTo(SQLS.dbpath, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLS.loading, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLS.chg, 2) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLD.IsTemp(RDMEM_64(tbl)), 1) ThenBlock: { ReturnValue(0) }
+        SQLD.Init()
+        SQLS.chg = 1
+        IfCondition EqualTo(SQLD.log, 0) ThenBlock: {
+            SQLD.log = Hash.New()
+            SQLD.lord = Array.Create(64)
+        }
+        // key: rowid digits, ':', table name
+        k = SQLD.kbuf
+        r = rid
+        neg = 0
+        IfCondition LessThan(r, 0) ThenBlock: {
+            neg = 1
+            r = Subtract(0, r)
+        }
+        tmp = Add(k, 900)
+        nd = 0
+        WhileLoop Or(EqualTo(nd, 0), GreaterThan(r, 0)) {
+            WRMEM_8(tmp, nd, Add(48, Modulo(r, 10)))
+            r = Divide(r, 10)
+            nd = Add(nd, 1)
+        }
+        o = 0
+        IfCondition EqualTo(neg, 1) ThenBlock: {
+            WRMEM_8(k, 0, 45)
+            o = 1
+        }
+        WhileLoop GreaterThan(nd, 0) {
+            nd = Subtract(nd, 1)
+            WRMEM_8(k, o, RDMEM_8(tmp, nd))
+            o = Add(o, 1)
+        }
+        WRMEM_8(k, o, 58)
+        o = Add(o, 1)
+        nm = RDMEM_64(tbl)
+        ln = StringLength(nm)
+        IfCondition GreaterThan(ln, 800) ThenBlock: {
+            SQLS.chg = 2
+            ReturnValue(0)
+        }
+        MemoryCopy(Add(k, o), nm, ln)
+        WRMEM_8(k, Add(o, ln), 0)
+        IfCondition EqualTo(Hash.Contains(SQLD.log, k), 1) ThenBlock: { ReturnValue(0) }
+        Hash.Set(SQLD.log, k, 1)
+        e = Allocate(24)
+        WRMEM_64(e, nm)
+        WRMEM_64(e, 8, rid)
+        WRMEM_64(e, 16, orig)
+        Array.Push(SQLD.lord, e)
+        IfCondition GreaterThan(Array.Size(SQLD.lord), 2000000) ThenBlock: { SQLS.chg = 2 }
+    }
+}
+
+// Row of tbl with this rowid now, or 0 (rowids are kept sorted).
+Function.SQLD.RowFor {
+    Input: tbl: Address
+    Input: rid: Integer
+    Output: Address
+    Body: {
+        ids = SQL.TabRowids(tbl)
+        lo = 0
+        hi = Array.Size(ids)
+        WhileLoop LessThan(lo, hi) {
+            mid = Divide(Add(lo, hi), 2)
+            v = Array.Get(ids, mid)
+            IfCondition EqualTo(v, rid) ThenBlock: { ReturnValue(SQL.RowAt(tbl, mid)) }
+            IfCondition LessThan(v, rid) ThenBlock: { lo = Add(mid, 1) } ElseBlock: { hi = mid }
+        }
+        ReturnValue(0)
+    }
+}
+
+// Index descriptors of a table, in SQL.SaveDB's order and naming:
+// [key cols, desc, raw collations, name].
+Function.SQLD.Indexes {
+    Input: tbl: Address
+    Output: Address
+    Body: {
+        nm = RDMEM_64(tbl)
+        out = Array.Create(4)
+        keys = SQL.TabKeys(tbl)
+        ki = 0
+        anum = 0
+        nk = Array.Size(keys)
+        WhileLoop LessThan(ki, nk) {
+            key = Array.Get(keys, ki)
+            use = 1
+            cell0 = SQL.KeyMeta(tbl, key)
+            IfCondition NotEqual(cell0, 0) ThenBlock: {
+                IfCondition EqualTo(RDMEM_64(cell0, 16), 2) ThenBlock: { use = 0 }
+            }
+            IfCondition EqualTo(SQL.KeyOwned(nm, key), 1) ThenBlock: { use = 0 }
+            IfCondition EqualTo(use, 1) ThenBlock: {
+                anum = Add(anum, 1)
+                rec = Allocate(32)
+                MemorySet(rec, 0, 32)
+                WRMEM_64(rec, key)
+                IfCondition NotEqual(cell0, 0) ThenBlock: {
+                    WRMEM_64(rec, 8, RDMEM_64(cell0))
+                    WRMEM_64(rec, 16, RDMEM_64(cell0, 8))
+                }
+                WRMEM_64(rec, 24, SQL.HeapStr(SQL.AutoName(nm, anum)))
+                Array.Push(out, rec)
+            }
+            ki = Add(ki, 1)
+        }
+        IfCondition NotEqual(SQLS.idxlist, 0) ThenBlock: {
+            li = 0
+            nli = Array.Size(SQLS.idxlist)
+            WhileLoop LessThan(li, nli) {
+                idx = Array.Get(SQLS.idxlist, li)
+                iname = RDMEM_64(idx)
+                IfCondition EqualTo(SQL.FindIdx(iname), idx) ThenBlock: {
+                    IfCondition EqualTo(SQL.EqStr(RDMEM_64(idx, 8), nm), 1) ThenBlock: {
+                        rec2 = Allocate(32)
+                        WRMEM_64(rec2, RDMEM_64(idx, 24))
+                        WRMEM_64(rec2, 8, RDMEM_64(idx, 40))
+                        WRMEM_64(rec2, 16, RDMEM_64(idx, 48))
+                        WRMEM_64(rec2, 24, iname)
+                        Array.Push(out, rec2)
+                    }
+                }
+                li = Add(li, 1)
+            }
+        }
+        ReturnValue(out)
+    }
+}
+
+// Set the probe collations/order for one index of tbl.
+Function.SQLD.UseIndex {
+    Input: tbl: Address
+    Input: rec: Address
+    Body: {
+        key = RDMEM_64(rec)
+        n = Array.Size(key)
+        IfCondition NotEqual(SQLD.kcoll, 0) ThenBlock: { Array.Destroy(SQLD.kcoll) }
+        SQLD.kcoll = Array.Create(Add(n, 1))
+        raw = RDMEM_64(rec, 16)
+        i = 0
+        WhileLoop LessThan(i, n) {
+            c = SQL.ColColl(SQL.ColAt(tbl, Array.Get(key, i)))
+            IfCondition NotEqual(raw, 0) ThenBlock: {
+                rv = Array.Get(raw, i)
+                IfCondition GreaterThan(rv, 0) ThenBlock: { c = Subtract(rv, 1) }
+            }
+            Array.Push(SQLD.kcoll, c)
+            i = Add(i, 1)
+        }
+        SQLD.kdesc = RDMEM_64(rec, 8)
+    }
+}
+
+Function.SQLD.Probe {
+    Input: key: Address
+    Input: row: Address
+    Input: rid: Integer
+    Body: {
+        IfCondition NotEqual(SQLD.kvals, 0) ThenBlock: { Array.Destroy(SQLD.kvals) }
+        n = Array.Size(key)
+        SQLD.kvals = Array.Create(Add(n, 1))
+        i = 0
+        WhileLoop LessThan(i, n) {
+            Array.Push(SQLD.kvals, Array.Get(row, Array.Get(key, i)))
+            i = Add(i, 1)
+        }
+        SQLD.krid = rid
+    }
+}
+
+Function.SQLD.SameCell {
+    Input: a: Address
+    Input: b: Address
+    Output: Integer
+    Body: {
+        IfCondition Or(EqualTo(a, 0), EqualTo(b, 0)) ThenBlock: { ReturnValue(0) }
+        la = RDMEM_64(a, 16)
+        IfCondition NotEqual(la, RDMEM_64(b, 16)) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQL.MemCmp(RDMEM_64(a, 8), la, RDMEM_64(b, 8), la), 0) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// Apply one touched row: its table cell and every index entry.
+Function.SQLD.ApplyRow {
+    Input: tbl: Address
+    Input: rid: Integer
+    Input: orig: Address
+    Input: fin: Address
+    Output: Integer
+    Body: {
+        nm = RDMEM_64(tbl)
+        root = SQL.RootOf(nm)
+        IfCondition LessEqual(root, 1) ThenBlock: { ReturnValue(0) }
+        oc = 0
+        nc = 0
+        IfCondition NotEqual(orig, 0) ThenBlock: { oc = SQL.EncodeRow(tbl, orig, rid) }
+        IfCondition NotEqual(fin, 0) ThenBlock: { nc = SQL.EncodeRow(tbl, fin, rid) }
+        same = SQLD.SameCell(oc, nc)
+        IfCondition EqualTo(same, 0) ThenBlock: {
+            SQLD.root = root
+            SQLD.krid = rid
+            IfCondition NotEqual(orig, 0) ThenBlock: {
+                IfCondition EqualTo(SQLD.DelTable(root, rid), 0) ThenBlock: { ReturnValue(0) }
+            }
+            IfCondition NotEqual(fin, 0) ThenBlock: {
+                b = SQLD.MakeCell(13, RDMEM_64(nc, 8), RDMEM_64(nc, 16), rid)
+                IfCondition EqualTo(b, 0) ThenBlock: { ReturnValue(0) }
+                SQLD.krid = rid
+                okt = SQLD.Insert(root, b)
+                SQLD.BFree(b)
+                IfCondition EqualTo(okt, 0) ThenBlock: { ReturnValue(0) }
+            }
+        }
+        SQL.FreeOne(oc)
+        SQL.FreeOne(nc)
+        IfCondition NotEqual(SQLD.ctbl, tbl) ThenBlock: {
+            SQLD.ctbl = tbl
+            SQLD.cidx = SQLD.Indexes(tbl)
+        }
+        idxs = SQLD.cidx
+        i = 0
+        n = Array.Size(idxs)
+        WhileLoop LessThan(i, n) {
+            rec = Array.Get(idxs, i)
+            key = RDMEM_64(rec)
+            iroot = SQL.RootOf(RDMEM_64(rec, 24))
+            IfCondition LessEqual(iroot, 1) ThenBlock: { ReturnValue(0) }
+            ok = 0
+            nk = 0
+            IfCondition NotEqual(orig, 0) ThenBlock: { ok = SQL.EncodeKey(orig, rid, key) }
+            IfCondition NotEqual(fin, 0) ThenBlock: { nk = SQL.EncodeKey(fin, rid, key) }
+            IfCondition EqualTo(SQLD.SameCell(ok, nk), 0) ThenBlock: {
+                SQLD.UseIndex(tbl, rec)
+                SQLD.root = iroot
+                IfCondition NotEqual(orig, 0) ThenBlock: {
+                    SQLD.Probe(key, orig, rid)
+                    IfCondition EqualTo(SQLD.DelIndex(iroot), 0) ThenBlock: { ReturnValue(0) }
+                }
+                IfCondition NotEqual(fin, 0) ThenBlock: {
+                    b2 = SQLD.MakeCell(10, RDMEM_64(nk, 8), RDMEM_64(nk, 16), 0)
+                    IfCondition EqualTo(b2, 0) ThenBlock: { ReturnValue(0) }
+                    SQLD.Probe(key, fin, rid)
+                    oki = SQLD.Insert(iroot, b2)
+                    SQLD.BFree(b2)
+                    IfCondition EqualTo(oki, 0) ThenBlock: { ReturnValue(0) }
+                }
+            }
+            SQL.FreeOne(ok)
+            SQL.FreeOne(nk)
+            i = Add(i, 1)
+        }
+        ReturnValue(1)
+    }
+}
+
+// Commit the touch log by editing the live page image. 1 committed,
+// 0 not possible here (caller rebuilds), -1 busy.
+Function.SQL.ApplyDelta {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLF.live, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.walon, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.reserved, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition LessThan(SQLF.npages, 1) ThenBlock: { ReturnValue(0) }
+        p1 = SQLF.Page(1)
+        IfCondition NotEqual(SQLF.Be32(p1, 52), 0) ThenBlock: { ReturnValue(0) }
+        SQLD.Init()
+        n = 0
+        IfCondition NotEqual(SQLD.lord, 0) ThenBlock: { n = Array.Size(SQLD.lord) }
+        // Many rows relative to the database: the rebuild is cheaper.
+        IfCondition GreaterThan(n, 512) ThenBlock: {
+            total = 0
+            names = Hash.Keys(SQLS.tabs)
+            t = 0
+            WhileLoop LessThan(t, Array.Size(names)) {
+                total = Add(total, SQL.NRows(Hash.Get(SQLS.tabs, Array.Get(names, t))))
+                t = Add(t, 1)
+            }
+            Array.Destroy(names)
+            IfCondition GreaterThan(Multiply(n, 3), total) ThenBlock: { ReturnValue(0) }
+        }
+        SQLD.DirtyReset()
+        SQLD.ctbl = 0
+        SQLD.cidx = 0
+        i = 0
+        WhileLoop LessThan(i, n) {
+            e = Array.Get(SQLD.lord, i)
+            tbl = SQL.FindTab(RDMEM_64(e))
+            IfCondition EqualTo(tbl, 0) ThenBlock: {
+                SQLF.live = 0
+                ReturnValue(0)
+            }
+            rid = RDMEM_64(e, 8)
+            orig = RDMEM_64(e, 16)
+            fin = SQLD.RowFor(tbl, rid)
+            IfCondition Or(NotEqual(orig, 0), NotEqual(fin, 0)) ThenBlock: {
+                IfCondition EqualTo(SQLD.ApplyRow(tbl, rid, orig, fin), 0) ThenBlock: {
+                    SQLF.live = 0
+                    ReturnValue(0)
+                }
+            }
+            i = Add(i, 1)
+        }
+        nxt = Add(SQLS.dbgen, 1)
+        p1b = SQLF.Page(1)
+        SQLF.PutBE32(p1b, 24, nxt)
+        SQLF.PutBE32(p1b, 28, SQLF.npages)
+        SQLF.PutBE32(p1b, 92, nxt)
+        SQLF.PutBE32(p1b, 96, 3046001)
+        SQLD.Mark(1)
+        rc = 0
+        IfCondition EqualTo(SQLW.on, 1) ThenBlock: {
+            rc = SQLW.Commit(SQLD.dlist)
+        } ElseBlock: {
+            rc = SQLL.CommitSome(SQLS.dbpath, SQLD.dlist)
+        }
+        IfCondition NotEqual(rc, 1) ThenBlock: {
+            SQLF.live = 0
+            IfCondition EqualTo(rc, -1) ThenBlock: { ReturnValue(-1) }
+            ReturnValue(0)
+        }
+        SQLS.dbgen = nxt
+        SQLF.change = nxt
+        SQLD.LogClear()
+        SQLD.DirtyReset()
+        ReturnValue(1)
+    }
+}
+
+// ---------------------------------------------------------------- TEMP
+// TEMP tables, views and triggers (and the indexes and triggers on TEMP
+// tables) share the one catalog but are named in SQLD.temps: they are never
+// written to the file, never logged for commit, and survive a reload.
+
+Function.SQLD.IsTemp {
+    Input: nm: Address
+    Output: Integer
+    Body: {
+        IfCondition Or(EqualTo(SQLD.temps, 0), EqualTo(nm, 0)) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(Hash.Get(SQLD.temps, nm), 0) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLD.TempAdd {
+    Input: nm: Address
+    Body: {
+        IfCondition EqualTo(SQLD.temps, 0) ThenBlock: { SQLD.temps = Hash.New() }
+        Hash.Set(SQLD.temps, nm, 1)
+    }
+}
+
+Function.SQLD.TempDel {
+    Input: nm: Address
+    Body: {
+        IfCondition NotEqual(SQLD.temps, 0) ThenBlock: { Hash.Delete(SQLD.temps, nm) }
+    }
+}
+
+// Forget TEMP names whose object is gone (after a rollback or a drop).
+Function.SQLD.TempSync {
+    Body: {
+        IfCondition EqualTo(SQLD.temps, 0) ThenBlock: { ReturnValue(0) }
+        ks = Hash.Keys(SQLD.temps)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(ks)) {
+            k = Array.Get(ks, i)
+            live = 0
+            IfCondition NotEqual(SQL.FindTab(k), 0) ThenBlock: { live = 1 }
+            IfCondition NotEqual(SQL.FindView(k), 0) ThenBlock: { live = 1 }
+            IfCondition NotEqual(SQL.FindTrig(k), 0) ThenBlock: { live = 1 }
+            IfCondition NotEqual(SQL.FindIdx(k), 0) ThenBlock: { live = 1 }
+            IfCondition EqualTo(live, 0) ThenBlock: { Hash.Delete(SQLD.temps, k) }
+            i = Add(i, 1)
+        }
+        Array.Destroy(ks)
+    }
+}
+
+// A schema change: TEMP objects (by the statement's TEMP flag or the table
+// they hang on) stay out of the file; anything else rebuilds and moves the
+// schema cookie.
+Function.SQL.NoteDDL {
+    Input: nm: Address
+    Input: owner: Address
+    Input: create: Integer
+    Body: {
+        tmp = 0
+        IfCondition EqualTo(create, 1) ThenBlock: {
+            IfCondition NotEqual(SQLD.ctemp, 0) ThenBlock: { tmp = 1 }
+        } ElseBlock: {
+            tmp = SQLD.IsTemp(nm)
+        }
+        IfCondition EqualTo(SQLD.IsTemp(owner), 1) ThenBlock: { tmp = 1 }
+        IfCondition EqualTo(tmp, 1) ThenBlock: {
+            SQL.IxReset()
+            IfCondition EqualTo(create, 1) ThenBlock: { SQLD.TempAdd(nm) } ElseBlock: { SQLD.TempDel(nm) }
+            ReturnValue(0)
+        }
+        SQL.NoteRebuild()
+    }
+}
+
+// Set aside the TEMP objects before the catalog is cleared for a reload:
+// [tables hash, views hash, triggers hash, index hash, idxlist entries].
+Function.SQLD.TempStash {
+    Output: Address
+    Body: {
+        IfCondition EqualTo(SQLD.temps, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(Hash.Size(SQLD.temps), 0) ThenBlock: { ReturnValue(0) }
+        st = Allocate(40)
+        th = Hash.New()
+        vh = Hash.New()
+        gh = Hash.New()
+        ih = Hash.New()
+        il = Array.Create(4)
+        ks = Hash.Keys(SQLD.temps)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(ks)) {
+            k = Array.Get(ks, i)
+            t = SQL.FindTab(k)
+            IfCondition NotEqual(t, 0) ThenBlock: { Hash.Set(th, k, t) }
+            v = SQL.FindView(k)
+            IfCondition NotEqual(v, 0) ThenBlock: { Hash.Set(vh, k, v) }
+            g = SQL.FindTrig(k)
+            IfCondition NotEqual(g, 0) ThenBlock: { Hash.Set(gh, k, g) }
+            x = SQL.FindIdx(k)
+            IfCondition NotEqual(x, 0) ThenBlock: { Hash.Set(ih, k, x) }
+            i = Add(i, 1)
+        }
+        Array.Destroy(ks)
+        IfCondition NotEqual(SQLS.idxlist, 0) ThenBlock: {
+            j = 0
+            WhileLoop LessThan(j, Array.Size(SQLS.idxlist)) {
+                it = Array.Get(SQLS.idxlist, j)
+                IfCondition EqualTo(SQLD.IsTemp(RDMEM_64(it)), 1) ThenBlock: { Array.Push(il, it) }
+                j = Add(j, 1)
+            }
+        }
+        WRMEM_64(st, th)
+        WRMEM_64(st, 8, vh)
+        WRMEM_64(st, 16, gh)
+        WRMEM_64(st, 24, ih)
+        WRMEM_64(st, 32, il)
+        ReturnValue(st)
+    }
+}
+
+Function.SQLD.CopyInto {
+    Input: src: Address
+    Input: dst: Address
+    Body: {
+        ks = Hash.Keys(src)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(ks)) {
+            k = Array.Get(ks, i)
+            IfCondition EqualTo(Hash.Get(dst, k), 0) ThenBlock: { Hash.Set(dst, k, Hash.Get(src, k)) }
+            i = Add(i, 1)
+        }
+        Array.Destroy(ks)
+    }
+}
+
+Function.SQLD.TempRestore {
+    Input: st: Address
+    Body: {
+        IfCondition EqualTo(st, 0) ThenBlock: { ReturnValue(0) }
+        SQLD.CopyInto(RDMEM_64(st), SQLS.tabs)
+        SQLD.CopyInto(RDMEM_64(st, 8), SQLS.views)
+        SQLD.CopyInto(RDMEM_64(st, 16), SQLS.trigs)
+        SQLD.CopyInto(RDMEM_64(st, 24), SQLS.idxs)
+        il = RDMEM_64(st, 32)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(il)) {
+            Array.Push(SQLS.idxlist, Array.Get(il, i))
+            i = Add(i, 1)
+        }
+        Deallocate(st, 40)
+    }
+}

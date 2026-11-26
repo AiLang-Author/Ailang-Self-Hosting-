@@ -1,0 +1,871 @@
+// Library.SQLWal.ailang — WAL mode as a full participant (sqlite3 3.x wal.c).
+//
+// A database whose header says WAL (bytes 18/19 = 2) stays in WAL mode. The
+// connection shares the wal-index in path-shm with other processes, through
+// pread/pwrite on one persistent descriptor (locks are POSIX locks on that
+// descriptor, as in os_unix.c):
+//   bytes 0..47 and 48..95  two copies of the index header (native order,
+//                           checksummed), written copy 1 first
+//   bytes 96..135           checkpoint info: nBackfill, aReadMark[5], ...
+//   lock bytes 120 WRITE, 121 CKPT, 122 RECOVER, 123..127 READ0..4, 128 DMS
+//   32 KB pages of hash tables: page 0 holds 4062 frame slots after the
+//   header, later pages 4096; each page has 8192 u16 hash slots at +16 KB.
+// Reading a snapshot holds a READ lock (READ0 when the WAL is fully
+// checkpointed, else a read mark equal to mxFrame) only while the database
+// and WAL are read into memory. A write holds the WRITE lock from the start
+// of the statement (or transaction) to its commit; commits append frames
+// with chained checksums, sync the WAL, add the frames to the hash tables
+// and publish a new header. The first connection (DMS lock exclusive) folds
+// any WAL into the database and rebuilds the index. A writer restarts the
+// WAL when it is fully checkpointed and unread; past 1000 frames, a commit
+// checkpoints when no reader holds a READ lock. The database file keeps a
+// SHARED lock for as long as the connection is attached, as sqlite3's does.
+// Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering. SCSL.
+
+LibraryImport.Arena
+LibraryImport.Array
+LibraryImport.SQLiteSQL.SQLLock
+
+FixedPool.SQLW {
+    "on": Initialize=0, CanChange=True
+    "shm": Initialize=-1, CanChange=True
+    "wal": Initialize=-1, CanChange=True
+    "path": Initialize=0, CanChange=True
+    "hb": Initialize=0, CanChange=True
+    "fl": Initialize=0, CanChange=True
+    "mx": Initialize=0, CanChange=True
+    "ich": Initialize=0, CanChange=True
+    "s1": Initialize=0, CanChange=True
+    "s2": Initialize=0, CanChange=True
+    "fc1": Initialize=0, CanChange=True
+    "fc2": Initialize=0, CanChange=True
+    "npg": Initialize=0, CanChange=True
+    "fmap": Initialize=0, CanChange=True
+    "wlock": Initialize=0, CanChange=True
+    "rslot": Initialize=-1, CanChange=True
+    "nckpt": Initialize=0, CanChange=True
+    "pg": Initialize=0, CanChange=True
+    "tused": Initialize=0, CanChange=True
+}
+
+// ---------------------------------------------------------------- basics
+
+// fcntl on the shm descriptor. type 0 read, 1 write, 2 unlock.
+Function.SQLW.Lk {
+    Input: type: Integer
+    Input: off: Integer
+    Input: n: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.fl, 0) ThenBlock: { SQLW.fl = Allocate(32) }
+        fl = SQLW.fl
+        MemorySet(fl, 0, 32)
+        WRMEM_8(fl, 0, type)
+        WRMEM_64(fl, 8, off)
+        WRMEM_64(fl, 16, n)
+        rc = SystemCall(72, SQLW.shm, 6, fl)
+        IfCondition LessThan(rc, 0) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+// Lock with retries for up to SQLL.busyms.
+Function.SQLW.LkWait {
+    Input: type: Integer
+    Input: off: Integer
+    Input: n: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.Lk(type, off, n), 1) ThenBlock: { ReturnValue(1) }
+        t0 = SQLL.NowMs()
+        nap = 1
+        WhileLoop LessThan(Subtract(SQLL.NowMs(), t0), SQLL.busyms) {
+            SQLL.Sleep(nap)
+            IfCondition EqualTo(SQLW.Lk(type, off, n), 1) ThenBlock: { ReturnValue(1) }
+            IfCondition LessThan(nap, 20) ThenBlock: { nap = Add(nap, nap) }
+        }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLW.PutLe {
+    Input: p: Address
+    Input: off: Integer
+    Input: v: Integer
+    Body: {
+        WRMEM_8(p, off, BitwiseAnd(v, 255))
+        WRMEM_8(p, Add(off, 1), BitwiseAnd(RightShift(v, 8), 255))
+        WRMEM_8(p, Add(off, 2), BitwiseAnd(RightShift(v, 16), 255))
+        WRMEM_8(p, Add(off, 3), BitwiseAnd(RightShift(v, 24), 255))
+    }
+}
+
+Function.SQLW.ShmSize {
+    Output: Integer
+    Body: { ReturnValue(SQLL.FileSize(SQLW.shm)) }
+}
+
+// Grow the shm file so [0, n) exists (zero-filled).
+Function.SQLW.Grow {
+    Input: n: Integer
+    Body: {
+        IfCondition LessThan(SQLW.ShmSize(), n) ThenBlock: { SystemCall(77, SQLW.shm, n) }
+    }
+}
+
+Function.SQLW.RdShm {
+    Input: buf: Address
+    Input: n: Integer
+    Input: off: Integer
+    Output: Integer
+    Body: {
+        MemorySet(buf, 0, n)
+        IfCondition LessThan(SQLW.ShmSize(), Add(off, n)) ThenBlock: { ReturnValue(0) }
+        ReturnValue(SQLL.PreadAll(SQLW.shm, buf, n, off))
+    }
+}
+
+// Checksum of n bytes (multiple of 8) as native little-endian words.
+Function.SQLW.Ck {
+    Input: p: Address
+    Input: n: Integer
+    Input: a: Integer
+    Input: b: Integer
+    Body: {
+        SQLF.ck1 = a
+        SQLF.ck2 = b
+        SQLF.CkAdd(p, n)
+    }
+}
+
+// ---------------------------------------------------------------- header
+
+// Read and check the index header into SQLW.hb (136 bytes). 1 valid.
+Function.SQLW.ReadHdr {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.hb, 0) ThenBlock: { SQLW.hb = Allocate(136) }
+        h = SQLW.hb
+        SQLW.RdShm(h, 136, 0)
+        IfCondition NotEqual(SQL.MemCmp(h, 48, Add(h, 48), 48), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(RDMEM_8(h, 12), 0) ThenBlock: { ReturnValue(0) }
+        SQLW.Ck(h, 40, 0, 0)
+        IfCondition NotEqual(SQLF.ck1, SQLF.Le32(h, 40)) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.ck2, SQLF.Le32(h, 44)) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+Function.SQLW.HMx {
+    Output: Integer
+    Body: { ReturnValue(SQLF.Le32(SQLW.hb, 16)) }
+}
+
+Function.SQLW.HBackfill {
+    Output: Integer
+    Body: { ReturnValue(SQLF.Le32(SQLW.hb, 96)) }
+}
+
+Function.SQLW.HMark {
+    Input: i: Integer
+    Output: Integer
+    Body: { ReturnValue(SQLF.Le32(SQLW.hb, Add(100, Multiply(i, 4)))) }
+}
+
+// 1 when the header in SQLW.hb is the snapshot we hold.
+Function.SQLW.Same {
+    Output: Integer
+    Body: {
+        h = SQLW.hb
+        IfCondition NotEqual(SQLF.Le32(h, 8), SQLW.ich) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.Le32(h, 16), SQLW.mx) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.Be32(h, 32), SQLW.s1) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.Be32(h, 36), SQLW.s2) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+// Take the header in SQLW.hb as our snapshot.
+Function.SQLW.Take {
+    Body: {
+        h = SQLW.hb
+        SQLW.ich = SQLF.Le32(h, 8)
+        SQLW.mx = SQLF.Le32(h, 16)
+        SQLW.npg = SQLF.Le32(h, 20)
+        SQLW.fc1 = SQLF.Le32(h, 24)
+        SQLW.fc2 = SQLF.Le32(h, 28)
+        SQLW.s1 = SQLF.Be32(h, 32)
+        SQLW.s2 = SQLF.Be32(h, 36)
+    }
+}
+
+// Publish our snapshot fields as the index header (copy 1, then copy 0).
+Function.SQLW.WriteHdr {
+    Body: {
+        b = Allocate(48)
+        MemorySet(b, 0, 48)
+        SQLW.PutLe(b, 0, 3007000)
+        SQLW.PutLe(b, 8, SQLW.ich)
+        WRMEM_8(b, 12, 1)
+        WRMEM_8(b, 13, 0)
+        ps = SQLF.ps
+        szp = BitwiseOr(BitwiseAnd(ps, 65280), RightShift(ps, 16))
+        WRMEM_8(b, 14, BitwiseAnd(szp, 255))
+        WRMEM_8(b, 15, BitwiseAnd(RightShift(szp, 8), 255))
+        SQLW.PutLe(b, 16, SQLW.mx)
+        SQLW.PutLe(b, 20, SQLW.npg)
+        SQLW.PutLe(b, 24, SQLW.fc1)
+        SQLW.PutLe(b, 28, SQLW.fc2)
+        // salts are the WAL header's bytes (big-endian), as sqlite3 copies them
+        SQLF.PutBE32(b, 32, SQLW.s1)
+        SQLF.PutBE32(b, 36, SQLW.s2)
+        SQLW.Ck(b, 40, 0, 0)
+        SQLW.PutLe(b, 40, SQLF.ck1)
+        SQLW.PutLe(b, 44, SQLF.ck2)
+        SQLW.Grow(32768)
+        SQLL.PwriteAll(SQLW.shm, b, 48, 48)
+        SQLL.PwriteAll(SQLW.shm, b, 48, 0)
+        Deallocate(b, 48)
+    }
+}
+
+Function.SQLW.PutCk {
+    Input: off: Integer
+    Input: v: Integer
+    Body: {
+        b = Allocate(8)
+        SQLW.PutLe(b, 0, v)
+        SQLW.Grow(32768)
+        SQLL.PwriteAll(SQLW.shm, b, 4, off)
+        Deallocate(b, 8)
+    }
+}
+
+// ---------------------------------------------------------------- hash
+
+Function.SQLW.HashPage {
+    Input: iframe: Integer
+    Output: Integer
+    Body: { ReturnValue(Divide(Add(iframe, 33), 4096)) }
+}
+
+// Add frames [from, to] (pages from SQLW.pg, frame k at index k-from) to
+// the hash tables, one 32 KB index page at a time.
+Function.SQLW.HashAdd {
+    Input: from: Integer
+    Input: to: Integer
+    Input: pgs: Address
+    Body: {
+        IfCondition EqualTo(SQLW.pg, 0) ThenBlock: { SQLW.pg = Allocate(32768) }
+        buf = SQLW.pg
+        f = from
+        WhileLoop LessEqual(f, to) {
+            ih = SQLW.HashPage(f)
+            base = Multiply(ih, 32768)
+            SQLW.Grow(Add(base, 32768))
+            SQLL.PreadAll(SQLW.shm, buf, 32768, base)
+            izero = 0
+            apg = 136
+            IfCondition GreaterThan(ih, 0) ThenBlock: {
+                izero = Add(4062, Multiply(Subtract(ih, 1), 4096))
+                apg = 0
+            }
+            WhileLoop And(LessEqual(f, to), EqualTo(SQLW.HashPage(f), ih)) {
+                idx = Subtract(f, izero)
+                pgno = Array.Get(pgs, Subtract(f, from))
+                IfCondition EqualTo(idx, 1) ThenBlock: { MemorySet(Add(buf, apg), 0, Subtract(32768, apg)) }
+                slot = Add(apg, Multiply(Subtract(idx, 1), 4))
+                IfCondition NotEqual(SQLF.Le32(buf, slot), 0) ThenBlock: {
+                    // Left over from a writer that did not commit: drop
+                    // every entry from idx on.
+                    z = Subtract(idx, 1)
+                    WhileLoop LessThan(Add(apg, Multiply(z, 4)), 16384) {
+                        SQLW.PutLe(buf, Add(apg, Multiply(z, 4)), 0)
+                        z = Add(z, 1)
+                    }
+                    q = 0
+                    WhileLoop LessThan(q, 8192) {
+                        hv = BitwiseOr(RDMEM_8(buf, Add(16384, Multiply(q, 2))), LeftShift(RDMEM_8(buf, Add(16385, Multiply(q, 2))), 8))
+                        IfCondition GreaterEqual(BitwiseAnd(hv, 65535), idx) ThenBlock: {
+                            WRMEM_8(buf, Add(16384, Multiply(q, 2)), 0)
+                            WRMEM_8(buf, Add(16385, Multiply(q, 2)), 0)
+                        }
+                        q = Add(q, 1)
+                    }
+                }
+                key = BitwiseAnd(Multiply(pgno, 383), 8191)
+                WhileLoop NotEqual(BitwiseOr(RDMEM_8(buf, Add(16384, Multiply(key, 2))), RDMEM_8(buf, Add(16385, Multiply(key, 2)))), 0) {
+                    key = BitwiseAnd(Add(key, 1), 8191)
+                }
+                SQLW.PutLe(buf, slot, pgno)
+                WRMEM_8(buf, Add(16384, Multiply(key, 2)), BitwiseAnd(idx, 255))
+                WRMEM_8(buf, Add(16385, Multiply(key, 2)), BitwiseAnd(RightShift(idx, 8), 255))
+                f = Add(f, 1)
+            }
+            // The header region of page 0 is not ours to rewrite.
+            IfCondition EqualTo(ih, 0) ThenBlock: {
+                SQLL.PwriteAll(SQLW.shm, Add(buf, 136), Subtract(32768, 136), 136)
+            } ElseBlock: {
+                SQLL.PwriteAll(SQLW.shm, buf, 32768, base)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- WAL file
+
+Function.SQLW.WalSize {
+    Output: Integer
+    Body: { ReturnValue(SQLL.FileSize(SQLW.wal)) }
+}
+
+// Scan the WAL: frames with our salts and a valid checksum chain, up to
+// limit (0: to the last commit). Calls back by filling pgs (page numbers)
+// and, with img = 1, copies pages into the image. Returns the last frame
+// used; SQLW.npg/fc1/fc2/s1/s2 describe it.
+Function.SQLW.Scan {
+    Input: limit: Integer
+    Input: img: Integer
+    Input: pgs: Address
+    Output: Integer
+    Body: {
+        sz = SQLW.WalSize()
+        IfCondition LessThan(sz, 32) ThenBlock: { ReturnValue(0) }
+        hdr = Allocate(32)
+        SQLL.PreadAll(SQLW.wal, hdr, 32, 0)
+        magic = SQLF.Be32(hdr, 0)
+        IfCondition NotEqual(magic, 931071618) ThenBlock: {
+            Deallocate(hdr, 32)
+            ReturnValue(0)
+        }
+        wps = SQLF.Be32(hdr, 8)
+        IfCondition EqualTo(wps, 1) ThenBlock: { wps = 65536 }
+        IfCondition NotEqual(wps, SQLF.ps) ThenBlock: {
+            Deallocate(hdr, 32)
+            ReturnValue(0)
+        }
+        salt1 = SQLF.Be32(hdr, 16)
+        salt2 = SQLF.Be32(hdr, 20)
+        SQLW.Ck(hdr, 24, 0, 0)
+        IfCondition Or(NotEqual(SQLF.ck1, SQLF.Be32(hdr, 24)), NotEqual(SQLF.ck2, SQLF.Be32(hdr, 28))) ThenBlock: {
+            Deallocate(hdr, 32)
+            ReturnValue(0)
+        }
+        SQLW.nckpt = SQLF.Be32(hdr, 12)
+        Deallocate(hdr, 32)
+        SQLW.s1 = salt1
+        SQLW.s2 = salt2
+        a1 = SQLF.ck1
+        a2 = SQLF.ck2
+        SQLW.fc1 = a1
+        SQLW.fc2 = a2
+        fr = Add(24, SQLF.ps)
+        buf = Allocate(fr)
+        last = 0
+        i = 1
+        going = 1
+        WhileLoop EqualTo(going, 1) {
+            IfCondition And(GreaterThan(limit, 0), GreaterThan(i, limit)) ThenBlock: { going = 0 }
+            off = Add(32, Multiply(Subtract(i, 1), fr))
+            IfCondition GreaterThan(Add(off, fr), sz) ThenBlock: { going = 0 }
+            IfCondition EqualTo(going, 1) ThenBlock: {
+                SQLL.PreadAll(SQLW.wal, buf, fr, off)
+                IfCondition Or(NotEqual(SQLF.Be32(buf, 8), salt1), NotEqual(SQLF.Be32(buf, 12), salt2)) ThenBlock: { going = 0 }
+            }
+            IfCondition EqualTo(going, 1) ThenBlock: {
+                SQLW.Ck(buf, 8, a1, a2)
+                SQLF.CkAdd(Add(buf, 24), SQLF.ps)
+                IfCondition Or(NotEqual(SQLF.ck1, SQLF.Be32(buf, 16)), NotEqual(SQLF.ck2, SQLF.Be32(buf, 20))) ThenBlock: { going = 0 }
+            }
+            IfCondition EqualTo(going, 1) ThenBlock: {
+                a1 = SQLF.ck1
+                a2 = SQLF.ck2
+                pgno = SQLF.Be32(buf, 0)
+                IfCondition NotEqual(pgs, 0) ThenBlock: { Array.Push(pgs, pgno) }
+                IfCondition EqualTo(img, 1) ThenBlock: {
+                    WhileLoop LessThan(SQLF.npages, pgno) { SQLF.Alloc() }
+                    MemoryCopy(SQLF.Page(pgno), Add(buf, 24), SQLF.ps)
+                    SQLW.MapSet(pgno, i)
+                }
+                IfCondition NotEqual(SQLF.Be32(buf, 4), 0) ThenBlock: {
+                    last = i
+                    SQLW.npg = SQLF.Be32(buf, 4)
+                    SQLW.fc1 = a1
+                    SQLW.fc2 = a2
+                    IfCondition EqualTo(img, 1) ThenBlock: {
+                        // a commit frame's size truncates the image
+                        WhileLoop GreaterThan(SQLF.npages, SQLW.npg) {
+                            Deallocate(Array.Pop(SQLF.pages), SQLF.ps)
+                            SQLF.npages = Subtract(SQLF.npages, 1)
+                        }
+                    }
+                }
+                i = Add(i, 1)
+            }
+        }
+        Deallocate(buf, fr)
+        ReturnValue(last)
+    }
+}
+
+// Latest frame holding each page (0 none), for reading old page versions.
+Function.SQLW.MapSet {
+    Input: pgno: Integer
+    Input: frame: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.fmap, 0) ThenBlock: { SQLW.fmap = Array.Create(64) }
+        WhileLoop LessEqual(Array.Size(SQLW.fmap), pgno) { Array.Push(SQLW.fmap, 0) }
+        Array.Set(SQLW.fmap, pgno, frame)
+    }
+}
+
+Function.SQLW.MapGet {
+    Input: pgno: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.fmap, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition GreaterEqual(pgno, Array.Size(SQLW.fmap)) ThenBlock: { ReturnValue(0) }
+        ReturnValue(Array.Get(SQLW.fmap, pgno))
+    }
+}
+
+// Rebuild the index from the WAL (sqlite3's walIndexRecover). Needs every
+// shm lock but DMS held exclusively by us or no one else attached.
+Function.SQLW.Recover {
+    Body: {
+        old = 0
+        IfCondition EqualTo(SQLW.ReadHdr(), 1) ThenBlock: { old = SQLF.Le32(SQLW.hb, 8) }
+        // Others may have the index mapped: overwrite it, never truncate.
+        SQLW.Grow(32768)
+        zsz = SQLW.ShmSize()
+        zb = Allocate(32768)
+        MemorySet(zb, 0, 32768)
+        zo = 0
+        WhileLoop LessThan(zo, zsz) {
+            SQLL.PwriteAll(SQLW.shm, zb, 32768, zo)
+            zo = Add(zo, 32768)
+        }
+        Deallocate(zb, 32768)
+        pgs = Array.Create(64)
+        SQLW.s1 = 0
+        SQLW.s2 = 0
+        SQLW.fc1 = 0
+        SQLW.fc2 = 0
+        SQLW.npg = SQLF.npages
+        mx = SQLW.Scan(0, 0, pgs)
+        IfCondition GreaterThan(mx, 0) ThenBlock: { SQLW.HashAdd(1, mx, pgs) }
+        Array.Destroy(pgs)
+        SQLW.mx = mx
+        SQLW.ich = Add(old, 1)
+        SQLW.WriteHdr()
+        SQLW.PutCk(96, 0)
+        SQLW.PutCk(100, 0)
+        SQLW.PutCk(104, mx)
+        SQLW.PutCk(108, 4294967295)
+        SQLW.PutCk(112, 4294967295)
+        SQLW.PutCk(116, 4294967295)
+        SQLW.ReadHdr()
+    }
+}
+
+// ---------------------------------------------------------------- read
+
+// Hold a READ lock fitting the current header (SQLW.hb). 1 ok.
+Function.SQLW.BeginRead {
+    Output: Integer
+    Body: {
+        t0 = SQLL.NowMs()
+        WhileLoop LessThan(Subtract(SQLL.NowMs(), t0), SQLL.busyms) {
+            IfCondition EqualTo(SQLW.ReadHdr(), 0) ThenBlock: {
+                // Unset or torn header: recover under every lock but DMS.
+                IfCondition EqualTo(SQLW.Lk(1, 120, 8), 1) ThenBlock: {
+                    IfCondition EqualTo(SQLW.ReadHdr(), 0) ThenBlock: { SQLW.Recover() }
+                    IfCondition EqualTo(SQLW.wlock, 1) ThenBlock: {
+                        SQLW.Lk(2, 121, 7)
+                    } ElseBlock: {
+                        SQLW.Lk(2, 120, 8)
+                    }
+                }
+            }
+            IfCondition EqualTo(SQLW.ReadHdr(), 1) ThenBlock: {
+                mx = SQLW.HMx()
+                slot = -1
+                IfCondition EqualTo(mx, SQLW.HBackfill()) ThenBlock: {
+                    IfCondition EqualTo(SQLW.Lk(0, 123, 1), 1) ThenBlock: { slot = 0 }
+                } ElseBlock: {
+                    i = 1
+                    WhileLoop And(LessThan(i, 5), LessThan(slot, 0)) {
+                        IfCondition EqualTo(SQLW.HMark(i), mx) ThenBlock: {
+                            IfCondition EqualTo(SQLW.Lk(0, Add(123, i), 1), 1) ThenBlock: { slot = i }
+                        }
+                        i = Add(i, 1)
+                    }
+                    i = 1
+                    WhileLoop And(LessThan(i, 5), LessThan(slot, 0)) {
+                        IfCondition EqualTo(SQLW.Lk(1, Add(123, i), 1), 1) ThenBlock: {
+                            SQLW.PutCk(Add(100, Multiply(i, 4)), mx)
+                            SQLW.Lk(0, Add(123, i), 1)
+                            slot = i
+                        }
+                        i = Add(i, 1)
+                    }
+                }
+                IfCondition GreaterEqual(slot, 0) ThenBlock: {
+                    // The header must not have moved while we locked.
+                    keep = SQLF.Le32(SQLW.hb, 8)
+                    ok = SQLW.ReadHdr()
+                    IfCondition And(EqualTo(ok, 1), EqualTo(SQLF.Le32(SQLW.hb, 8), keep)) ThenBlock: {
+                        IfCondition Or(EqualTo(slot, 0), EqualTo(SQLW.HMark(slot), mx)) ThenBlock: {
+                            SQLW.rslot = slot
+                            ReturnValue(1)
+                        }
+                    }
+                    SQLW.Lk(2, Add(123, slot), 1)
+                }
+            }
+            SQLL.Sleep(1)
+        }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLW.EndRead {
+    Body: {
+        IfCondition GreaterEqual(SQLW.rslot, 0) ThenBlock: {
+            SQLW.Lk(2, Add(123, SQLW.rslot), 1)
+            SQLW.rslot = -1
+        }
+    }
+}
+
+// The page image of the snapshot in SQLW.hb: the database file (already
+// read by SQLF.ReadFile) plus every frame up to mxFrame.
+Function.SQLW.Overlay {
+    Body: {
+        IfCondition NotEqual(SQLW.fmap, 0) ThenBlock: { Array.Destroy(SQLW.fmap) }
+        SQLW.fmap = 0
+        mx = SQLW.HMx()
+        hs1 = SQLF.Be32(SQLW.hb, 32)
+        hs2 = SQLF.Be32(SQLW.hb, 36)
+        dbn = SQLF.npages
+        IfCondition GreaterThan(mx, 0) ThenBlock: { SQLW.Scan(mx, 1, 0) }
+        SQLW.Take()
+        IfCondition EqualTo(mx, 0) ThenBlock: { SQLW.npg = dbn }
+        // our scan read the salts of the WAL file; the header's rule
+        SQLW.s1 = hs1
+        SQLW.s2 = hs2
+    }
+}
+
+// Re-read the database and WAL under a READ lock. 1 ok, -1 busy.
+Function.SQLW.Load {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.BeginRead(), 0) ThenBlock: { ReturnValue(-1) }
+        // pages written by a checkpoint since our last read are re-read
+        sz = SQLL.FileSize(SQLL.fd)
+        np = Divide(sz, SQLF.ps)
+        i = 1
+        WhileLoop LessEqual(i, np) {
+            WhileLoop LessThan(SQLF.npages, i) { SQLF.Alloc() }
+            SQLL.PreadAll(SQLL.fd, SQLF.Page(i), SQLF.ps, Multiply(Subtract(i, 1), SQLF.ps))
+            i = Add(i, 1)
+        }
+        WhileLoop GreaterThan(SQLF.npages, np) {
+            Deallocate(Array.Pop(SQLF.pages), SQLF.ps)
+            SQLF.npages = Subtract(SQLF.npages, 1)
+        }
+        SQLW.Overlay()
+        SQLW.EndRead()
+        ReturnValue(1)
+    }
+}
+
+// 1 when another connection committed since our snapshot.
+Function.SQLW.Stale {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.ReadHdr(), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLW.Same(), 1) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+// ---------------------------------------------------------------- attach
+
+Function.SQLW.Detach {
+    Body: {
+        IfCondition GreaterEqual(SQLW.shm, 0) ThenBlock: { SystemCall(3, SQLW.shm) }
+        IfCondition GreaterEqual(SQLW.wal, 0) ThenBlock: { SystemCall(3, SQLW.wal) }
+        SQLW.shm = -1
+        SQLW.wal = -1
+        SQLW.on = 0
+        SQLW.wlock = 0
+        SQLW.rslot = -1
+    }
+}
+
+// Enter WAL mode for path (the database file, holding SHARED, has been read
+// into the image). The first connection folds the WAL into the database
+// and starts an empty index; later ones read their snapshot through the
+// index. 1 ok, 0 I/O error, -1 busy.
+Function.SQLW.Attach {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.on, 1) ThenBlock: { ReturnValue(SQLW.Load()) }
+        SQLW.shm = SystemCall(2, StringConcat(path, "-shm"), 66, 420)
+        SQLW.wal = SystemCall(2, StringConcat(path, "-wal"), 66, 420)
+        IfCondition Or(LessThan(SQLW.shm, 0), LessThan(SQLW.wal, 0)) ThenBlock: {
+            SQLW.Detach()
+            ReturnValue(0)
+        }
+        SQLW.on = 1
+        SQLW.path = path
+        IfCondition EqualTo(SQLW.Lk(1, 128, 1), 1) ThenBlock: {
+            // Alone: fold every committed frame into the database file.
+            IfCondition NotEqual(SQLW.fmap, 0) ThenBlock: { Array.Destroy(SQLW.fmap) }
+            SQLW.fmap = 0
+            mx = SQLW.Scan(0, 1, 0)
+            IfCondition GreaterThan(mx, 0) ThenBlock: {
+                IfCondition EqualTo(SQLL.Wait(4), 0) ThenBlock: {
+                    SQLW.Detach()
+                    ReturnValue(-1)
+                }
+                ps = SQLF.ps
+                k = 1
+                WhileLoop LessEqual(k, SQLF.npages) {
+                    IfCondition EqualTo(SQLL.PwriteAll(SQLL.fd, SQLF.Page(k), ps, Multiply(Subtract(k, 1), ps)), 0) ThenBlock: {
+                        SQLW.Detach()
+                        ReturnValue(0)
+                    }
+                    k = Add(k, 1)
+                }
+                SystemCall(77, SQLL.fd, Multiply(SQLF.npages, ps))
+                SystemCall(74, SQLL.fd)
+                SQLL.Down(1)
+            }
+            SystemCall(77, SQLW.wal, 0)
+            SystemCall(74, SQLW.wal)
+            SystemCall(77, SQLW.shm, 0)
+            SQLW.Lk(1, 120, 8)
+            SQLW.Recover()
+            SQLW.Lk(2, 120, 8)
+            SQLW.Lk(0, 128, 1)
+            SQLW.Take()
+            SQLW.npg = SQLF.npages
+            IfCondition NotEqual(SQLW.fmap, 0) ThenBlock: { Array.Destroy(SQLW.fmap) }
+            SQLW.fmap = 0
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(SQLW.LkWait(0, 128, 1), 0) ThenBlock: {
+            SQLW.Detach()
+            ReturnValue(-1)
+        }
+        ReturnValue(SQLW.Load())
+    }
+}
+
+// ---------------------------------------------------------------- write
+
+// Take the WRITE lock for a statement or transaction. 1 ok; 0 busy; 2 ok
+// but another connection committed since our snapshot (caller reloads).
+Function.SQLW.BeginWrite {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLW.wlock, 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLW.LkWait(1, 120, 1), 0) ThenBlock: { ReturnValue(0) }
+        SQLW.wlock = 1
+        IfCondition EqualTo(SQLW.ReadHdr(), 0) ThenBlock: { ReturnValue(2) }
+        IfCondition EqualTo(SQLW.Same(), 0) ThenBlock: { ReturnValue(2) }
+        ReturnValue(1)
+    }
+}
+
+Function.SQLW.EndWrite {
+    Body: {
+        IfCondition EqualTo(SQLW.wlock, 1) ThenBlock: {
+            SQLW.Lk(2, 120, 1)
+            SQLW.wlock = 0
+        }
+    }
+}
+
+// Old content of page pg at our snapshot into buf (zeros past the end).
+Function.SQLW.OldPage {
+    Input: pg: Integer
+    Input: buf: Address
+    Body: {
+        ps = SQLF.ps
+        MemorySet(buf, 0, ps)
+        IfCondition GreaterThan(pg, SQLW.npg) ThenBlock: { ReturnValue(0) }
+        fr = SQLW.MapGet(pg)
+        IfCondition GreaterThan(fr, 0) ThenBlock: {
+            SQLL.PreadAll(SQLW.wal, buf, ps, Add(Add(32, Multiply(Subtract(fr, 1), Add(24, ps))), 24))
+            ReturnValue(0)
+        }
+        IfCondition LessEqual(Multiply(pg, ps), SQLL.FileSize(SQLL.fd)) ThenBlock: {
+            SQLL.PreadAll(SQLL.fd, buf, ps, Multiply(Subtract(pg, 1), ps))
+        }
+    }
+}
+
+// Copy every frame into the database once no READ lock is held anywhere.
+Function.SQLW.Checkpoint {
+    Body: {
+        IfCondition EqualTo(SQLW.Lk(1, 121, 1), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLW.Lk(1, 123, 5), 0) ThenBlock: {
+            SQLW.Lk(2, 121, 1)
+            ReturnValue(0)
+        }
+        ps = SQLF.ps
+        ok = 1
+        p = 1
+        WhileLoop And(LessEqual(p, SQLF.npages), EqualTo(ok, 1)) {
+            IfCondition GreaterThan(SQLW.MapGet(p), 0) ThenBlock: {
+                ok = SQLL.PwriteAll(SQLL.fd, SQLF.Page(p), ps, Multiply(Subtract(p, 1), ps))
+            }
+            p = Add(p, 1)
+        }
+        IfCondition EqualTo(ok, 1) ThenBlock: {
+            IfCondition GreaterThan(SQLL.FileSize(SQLL.fd), Multiply(SQLF.npages, ps)) ThenBlock: {
+                SystemCall(77, SQLL.fd, Multiply(SQLF.npages, ps))
+            }
+            IfCondition EqualTo(SystemCall(74, SQLL.fd), 0) ThenBlock: { SQLW.PutCk(96, SQLW.mx) }
+        }
+        SQLW.Lk(2, 123, 5)
+        SQLW.Lk(2, 121, 1)
+    }
+}
+
+// Append the listed pages (0: every page that differs from the snapshot)
+// as one transaction. Needs the WRITE lock and a current snapshot.
+// 1 committed, 0 I/O error, -1 busy.
+Function.SQLW.Commit {
+    Input: list: Address
+    Output: Integer
+    Body: {
+        SQLL.busy = 0
+        IfCondition EqualTo(SQLW.wlock, 0) ThenBlock: {
+            r = SQLW.BeginWrite()
+            IfCondition EqualTo(r, 0) ThenBlock: {
+                SQLL.busy = 1
+                ReturnValue(-1)
+            }
+        }
+        IfCondition Or(EqualTo(SQLW.ReadHdr(), 0), EqualTo(SQLW.Same(), 0)) ThenBlock: {
+            SQLL.busy = 1
+            ReturnValue(-1)
+        }
+        ps = SQLF.ps
+        np = SQLF.npages
+        pgs = Array.Create(16)
+        IfCondition NotEqual(list, 0) ThenBlock: {
+            k = 0
+            WhileLoop LessThan(k, Array.Size(list)) {
+                pg = Array.Get(list, k)
+                IfCondition And(GreaterThan(pg, 0), LessEqual(pg, np)) ThenBlock: { Array.Push(pgs, pg) }
+                k = Add(k, 1)
+            }
+        } ElseBlock: {
+            old = Allocate(ps)
+            pg2 = 1
+            WhileLoop LessEqual(pg2, np) {
+                SQLW.OldPage(pg2, old)
+                IfCondition Or(GreaterThan(pg2, SQLW.npg), EqualTo(SQLL.PageEq(old, SQLF.Page(pg2), ps), 0)) ThenBlock: { Array.Push(pgs, pg2) }
+                pg2 = Add(pg2, 1)
+            }
+            Deallocate(old, ps)
+        }
+        IfCondition And(EqualTo(Array.Size(pgs), 0), EqualTo(np, SQLW.npg)) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(Array.Size(pgs), 0) ThenBlock: { Array.Push(pgs, 1) }
+        // Restart a fully checkpointed WAL that no one is reading.
+        IfCondition And(GreaterThan(SQLW.mx, 0), EqualTo(SQLW.HBackfill(), SQLW.mx)) ThenBlock: {
+            IfCondition EqualTo(SQLW.Lk(1, 124, 4), 1) ThenBlock: {
+                SQLW.mx = 0
+                SQLW.s1 = Add(SQLW.s1, 1)
+                SQLW.PutCk(96, 0)
+                SQLW.PutCk(104, 0)
+                SQLW.PutCk(108, 4294967295)
+                SQLW.PutCk(112, 4294967295)
+                SQLW.PutCk(116, 4294967295)
+                SQLW.nckpt = Add(SQLW.nckpt, 1)
+                SQLW.Lk(2, 124, 4)
+                IfCondition NotEqual(SQLW.fmap, 0) ThenBlock: { Array.Destroy(SQLW.fmap) }
+                SQLW.fmap = 0
+                SQLW.ich = Add(SQLW.ich, 1)
+                SQLW.WriteHdr()
+            }
+        }
+        fr = Add(24, ps)
+        n = Array.Size(pgs)
+        start = SQLW.mx
+        IfCondition EqualTo(start, 0) ThenBlock: {
+            // A new WAL generation: header with fresh salts.
+            rnd = Allocate(8)
+            SystemCall(318, rnd, 8, 0)
+            IfCondition And(EqualTo(SQLW.s1, 0), EqualTo(SQLW.s2, 0)) ThenBlock: {
+                SQLW.s1 = BitwiseAnd(RDMEM_64(rnd), 4294967295)
+            }
+            SQLW.s2 = BitwiseAnd(SQLX.Shr(RDMEM_64(rnd), 32), 4294967295)
+            Deallocate(rnd, 8)
+            wh = Allocate(32)
+            MemorySet(wh, 0, 32)
+            SQLF.PutBE32(wh, 0, 931071618)
+            SQLF.PutBE32(wh, 4, 3007000)
+            SQLF.PutBE32(wh, 8, ps)
+            SQLF.PutBE32(wh, 12, SQLW.nckpt)
+            SQLF.PutBE32(wh, 16, SQLW.s1)
+            SQLF.PutBE32(wh, 20, SQLW.s2)
+            SQLW.Ck(wh, 24, 0, 0)
+            SQLF.PutBE32(wh, 24, SQLF.ck1)
+            SQLF.PutBE32(wh, 28, SQLF.ck2)
+            SQLW.fc1 = SQLF.ck1
+            SQLW.fc2 = SQLF.ck2
+            okh = SQLL.PwriteAll(SQLW.wal, wh, 32, 0)
+            Deallocate(wh, 32)
+            IfCondition EqualTo(okh, 0) ThenBlock: { ReturnValue(0) }
+        }
+        blen = Multiply(n, fr)
+        fb = Allocate(blen)
+        MemorySet(fb, 0, blen)
+        a1 = SQLW.fc1
+        a2 = SQLW.fc2
+        i = 0
+        WhileLoop LessThan(i, n) {
+            at = Multiply(i, fr)
+            pg3 = Array.Get(pgs, i)
+            SQLF.PutBE32(fb, at, pg3)
+            IfCondition EqualTo(i, Subtract(n, 1)) ThenBlock: { SQLF.PutBE32(fb, Add(at, 4), np) }
+            SQLF.PutBE32(fb, Add(at, 8), SQLW.s1)
+            SQLF.PutBE32(fb, Add(at, 12), SQLW.s2)
+            MemoryCopy(Add(fb, Add(at, 24)), SQLF.Page(pg3), ps)
+            SQLW.Ck(Add(fb, at), 8, a1, a2)
+            SQLF.CkAdd(Add(fb, Add(at, 24)), ps)
+            a1 = SQLF.ck1
+            a2 = SQLF.ck2
+            SQLF.PutBE32(fb, Add(at, 16), a1)
+            SQLF.PutBE32(fb, Add(at, 20), a2)
+            i = Add(i, 1)
+        }
+        okw = SQLL.PwriteAll(SQLW.wal, fb, blen, Add(32, Multiply(start, fr)))
+        Deallocate(fb, blen)
+        IfCondition EqualTo(okw, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SystemCall(74, SQLW.wal), 0) ThenBlock: { ReturnValue(0) }
+        SQLW.HashAdd(Add(start, 1), Add(start, n), pgs)
+        j = 0
+        WhileLoop LessThan(j, n) {
+            SQLW.MapSet(Array.Get(pgs, j), Add(Add(start, 1), j))
+            j = Add(j, 1)
+        }
+        SQLW.mx = Add(start, n)
+        SQLW.npg = np
+        SQLW.fc1 = a1
+        SQLW.fc2 = a2
+        SQLW.ich = Add(SQLW.ich, 1)
+        SQLW.WriteHdr()
+        Array.Destroy(pgs)
+        IfCondition GreaterEqual(SQLW.mx, 1000) ThenBlock: { SQLW.Checkpoint() }
+        ReturnValue(1)
+    }
+}

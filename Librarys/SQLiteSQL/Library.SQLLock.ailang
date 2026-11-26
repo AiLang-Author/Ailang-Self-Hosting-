@@ -1,0 +1,660 @@
+// Library.SQLLock.ailang — SQLite-compatible file locking and rollback journal.
+//
+// Locks are POSIX advisory byte-range locks on the database file at the same
+// offsets SQLite uses (os_unix.c), so this engine and sqlite3 processes see
+// each other: PENDING at 0x40000000, RESERVED at PENDING+1, and the SHARED
+// range of 510 bytes after that.
+//   SHARED     read lock on the SHARED range (taken under a read lock on PENDING)
+//   RESERVED   write lock on the RESERVED byte (one writer at a time)
+//   PENDING    write lock on PENDING (no new readers)
+//   EXCLUSIVE  write lock on the SHARED range (no readers at all)
+// POSIX locks belong to the process and close() of ANY descriptor on the file
+// drops them all, so the database is read and written only through SQLL.fd.
+//
+// A commit writes a rollback journal (path-journal, SQLite's format) holding
+// the original image of every page it overwrites or truncates, syncs it, then
+// writes the new pages in place, syncs, and deletes the journal. Deleting the
+// journal is the commit point. A journal left behind by a crash (ours or
+// sqlite3's) is "hot" and is played back before the file is read.
+//
+// Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering. SCSL.
+
+LibraryImport.Arena
+LibraryImport.Array
+LibraryImport.SQLiteSQL.SQLBtree
+
+FixedPool.SQLL {
+    "fd": Initialize=0, CanChange=True
+    "open": Initialize=0, CanChange=True
+    "lock": Initialize=0, CanChange=True
+    "busyms": Initialize=5000, CanChange=True
+    "busy": Initialize=0, CanChange=True
+    "c24": Initialize=0, CanChange=True
+    "c32": Initialize=0, CanChange=True
+    "fsize": Initialize=0, CanChange=True
+    "fl": Initialize=0, CanChange=True
+    "ts": Initialize=0, CanChange=True
+}
+
+// fcntl lock request. type: 0 F_RDLCK, 1 F_WRLCK, 2 F_UNLCK.
+// cmd: 5 F_GETLK, 6 F_SETLK.
+Function.SQLL.Fl {
+    Input: type: Integer
+    Input: start: Integer
+    Input: len: Integer
+    Input: cmd: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLL.fl, 0) ThenBlock: { SQLL.fl = Allocate(32) }
+        fl = SQLL.fl
+        MemorySet(fl, 0, 32)
+        WRMEM_8(fl, 0, type)
+        WRMEM_64(fl, 8, start)
+        WRMEM_64(fl, 16, len)
+        rc = SystemCall(72, SQLL.fd, cmd, fl)
+        ReturnValue(rc)
+    }
+}
+
+Function.SQLL.NowMs {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLL.ts, 0) ThenBlock: { SQLL.ts = Allocate(16) }
+        SystemCall(228, 1, SQLL.ts)
+        sec = RDMEM_64(SQLL.ts)
+        ns = RDMEM_64(SQLL.ts, 8)
+        ReturnValue(Add(Multiply(sec, 1000), Divide(ns, 1000000)))
+    }
+}
+
+Function.SQLL.Sleep {
+    Input: ms: Integer
+    Body: {
+        IfCondition EqualTo(SQLL.ts, 0) ThenBlock: { SQLL.ts = Allocate(16) }
+        WRMEM_64(SQLL.ts, 0)
+        WRMEM_64(SQLL.ts, 8, Multiply(ms, 1000000))
+        SystemCall(35, SQLL.ts, 0)
+    }
+}
+
+// One non-blocking step toward `level` (1 SHARED, 2 RESERVED, 4 EXCLUSIVE).
+Function.SQLL.Try {
+    Input: level: Integer
+    Output: Integer
+    Body: {
+        IfCondition GreaterEqual(SQLL.lock, level) ThenBlock: { ReturnValue(1) }
+        pend = 1073741824
+        IfCondition EqualTo(level, 1) ThenBlock: {
+            IfCondition LessThan(SQLL.Fl(0, pend, 1, 6), 0) ThenBlock: { ReturnValue(0) }
+            rc = SQLL.Fl(0, Add(pend, 2), 510, 6)
+            SQLL.Fl(2, pend, 1, 6)
+            IfCondition LessThan(rc, 0) ThenBlock: { ReturnValue(0) }
+            SQLL.lock = 1
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(level, 2) ThenBlock: {
+            IfCondition LessThan(SQLL.lock, 1) ThenBlock: {
+                IfCondition EqualTo(SQLL.Try(1), 0) ThenBlock: { ReturnValue(0) }
+            }
+            IfCondition LessThan(SQLL.Fl(1, Add(pend, 1), 1, 6), 0) ThenBlock: { ReturnValue(0) }
+            SQLL.lock = 2
+            ReturnValue(1)
+        }
+        IfCondition LessThan(SQLL.lock, 2) ThenBlock: {
+            IfCondition EqualTo(SQLL.Try(2), 0) ThenBlock: { ReturnValue(0) }
+        }
+        IfCondition LessThan(SQLL.lock, 3) ThenBlock: {
+            IfCondition LessThan(SQLL.Fl(1, pend, 1, 6), 0) ThenBlock: { ReturnValue(0) }
+            SQLL.lock = 3
+        }
+        IfCondition LessThan(SQLL.Fl(1, Add(pend, 2), 510, 6), 0) ThenBlock: { ReturnValue(0) }
+        SQLL.lock = 4
+        ReturnValue(1)
+    }
+}
+
+// Like SQLL.Try, retrying for up to SQLL.busyms. A failed EXCLUSIVE drops
+// back from PENDING to RESERVED so readers are not starved forever.
+Function.SQLL.Wait {
+    Input: level: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLL.Try(level), 1) ThenBlock: { ReturnValue(1) }
+        t0 = SQLL.NowMs()
+        nap = 1
+        WhileLoop LessThan(Subtract(SQLL.NowMs(), t0), SQLL.busyms) {
+            SQLL.Sleep(nap)
+            IfCondition EqualTo(SQLL.Try(level), 1) ThenBlock: { ReturnValue(1) }
+            IfCondition LessThan(nap, 20) ThenBlock: { nap = Add(nap, nap) }
+        }
+        IfCondition EqualTo(SQLL.lock, 3) ThenBlock: {
+            SQLL.Fl(2, 1073741824, 1, 6)
+            SQLL.lock = 2
+        }
+        ReturnValue(0)
+    }
+}
+
+// Drop to `level` (0 none, 1 SHARED).
+Function.SQLL.Down {
+    Input: level: Integer
+    Body: {
+        IfCondition EqualTo(SQLL.open, 0) ThenBlock: { ReturnValue(0) }
+        // A WAL-mode connection keeps SHARED while it is open (sqlite3 does,
+        // and the last one to close may otherwise remove the WAL under us).
+        IfCondition And(EqualTo(level, 0), EqualTo(SQLW.on, 1)) ThenBlock: { level = 1 }
+        IfCondition LessEqual(SQLL.lock, level) ThenBlock: { ReturnValue(0) }
+        pend = 1073741824
+        IfCondition EqualTo(level, 1) ThenBlock: {
+            SQLL.Fl(0, Add(pend, 2), 510, 6)
+            SQLL.Fl(2, pend, 2, 6)
+            SQLL.lock = 1
+            ReturnValue(0)
+        }
+        SQLL.Fl(2, pend, 512, 6)
+        SQLL.lock = 0
+    }
+}
+
+// 1 when another process holds RESERVED (it is mid-transaction, so its
+// journal is not hot).
+Function.SQLL.ReservedHeld {
+    Output: Integer
+    Body: {
+        SQLL.Fl(1, 1073741825, 1, 5)
+        t = RDMEM_8(SQLL.fl, 0)
+        IfCondition EqualTo(t, 2) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+Function.SQLL.FileSize {
+    Input: fd: Integer
+    Output: Integer
+    Body: {
+        st = Allocate(256)
+        MemorySet(st, 0, 256)
+        rc = SystemCall(5, fd, st)
+        sz = RDMEM_64(st, 48)
+        Deallocate(st, 256)
+        IfCondition LessThan(rc, 0) ThenBlock: { ReturnValue(-1) }
+        ReturnValue(sz)
+    }
+}
+
+Function.SQLL.PathSize {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        st = Allocate(256)
+        MemorySet(st, 0, 256)
+        rc = SystemCall(4, path, st)
+        sz = RDMEM_64(st, 48)
+        Deallocate(st, 256)
+        IfCondition LessThan(rc, 0) ThenBlock: { ReturnValue(-1) }
+        ReturnValue(sz)
+    }
+}
+
+Function.SQLL.DirSync {
+    Input: path: Address
+    Body: {
+        n = StringLength(path)
+        slash = -1
+        i = 0
+        WhileLoop LessThan(i, n) {
+            IfCondition EqualTo(RDMEM_8(path, i), 47) ThenBlock: { slash = i }
+            i = Add(i, 1)
+        }
+        d = "."
+        IfCondition EqualTo(slash, 0) ThenBlock: { d = "/" }
+        IfCondition GreaterThan(slash, 0) ThenBlock: {
+            d = Allocate(Add(slash, 1))
+            MemorySet(d, 0, Add(slash, 1))
+            MemoryCopy(d, path, slash)
+        }
+        fd = SystemCall(2, d, 0, 0)
+        IfCondition LessThan(fd, 0) ThenBlock: { ReturnValue(0) }
+        SystemCall(74, fd)
+        SystemCall(3, fd)
+    }
+}
+
+Function.SQLL.PreadAll {
+    Input: fd: Integer
+    Input: buf: Address
+    Input: n: Integer
+    Input: off: Integer
+    Output: Integer
+    Body: {
+        got = 0
+        WhileLoop LessThan(got, n) {
+            r = SystemCall(17, fd, Add(buf, got), Subtract(n, got), Add(off, got))
+            IfCondition LessEqual(r, 0) ThenBlock: { ReturnValue(got) }
+            got = Add(got, r)
+        }
+        ReturnValue(got)
+    }
+}
+
+Function.SQLL.PwriteAll {
+    Input: fd: Integer
+    Input: buf: Address
+    Input: n: Integer
+    Input: off: Integer
+    Output: Integer
+    Body: {
+        done = 0
+        WhileLoop LessThan(done, n) {
+            r = SystemCall(18, fd, Add(buf, done), Subtract(n, done), Add(off, done))
+            IfCondition LessEqual(r, 0) ThenBlock: { ReturnValue(0) }
+            done = Add(done, r)
+        }
+        ReturnValue(1)
+    }
+}
+
+// Header bytes 24..39 (change counter, size, freelist) and the file size:
+// when either moved, another connection committed since we read the file.
+Function.SQLL.NoteFile {
+    Body: {
+        h = Allocate(100)
+        MemorySet(h, 0, 100)
+        SQLL.PreadAll(SQLL.fd, h, 100, 0)
+        SQLL.c24 = RDMEM_64(h, 24)
+        SQLL.c32 = RDMEM_64(h, 32)
+        Deallocate(h, 100)
+        SQLL.fsize = SQLL.FileSize(SQLL.fd)
+    }
+}
+
+Function.SQLL.Stale {
+    Output: Integer
+    Body: {
+        h = Allocate(100)
+        MemorySet(h, 0, 100)
+        SQLL.PreadAll(SQLL.fd, h, 100, 0)
+        a = RDMEM_64(h, 24)
+        b = RDMEM_64(h, 32)
+        Deallocate(h, 100)
+        IfCondition NotEqual(a, SQLL.c24) ThenBlock: { ReturnValue(1) }
+        IfCondition NotEqual(b, SQLL.c32) ThenBlock: { ReturnValue(1) }
+        IfCondition NotEqual(SQLL.FileSize(SQLL.fd), SQLL.fsize) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLL.Cksum {
+    Input: nonce: Integer
+    Input: data: Address
+    Input: psz: Integer
+    Output: Integer
+    Body: {
+        c = nonce
+        i = Subtract(psz, 200)
+        WhileLoop GreaterThan(i, 0) {
+            c = Add(c, BitwiseAnd(RDMEM_8(data, i), 255))
+            i = Subtract(i, 200)
+        }
+        ReturnValue(BitwiseAnd(c, 4294967295))
+    }
+}
+
+Function.SQLL.MagicOk {
+    Input: b: Address
+    Output: Integer
+    Body: {
+        IfCondition NotEqual(SQLF.Be32(b, 0), 3654616569) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQLF.Be32(b, 4), 547447767) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+// Play back a hot journal. Called holding SHARED. 1 = done or nothing to do,
+// 0 = I/O error, -1 = busy (could not get EXCLUSIVE).
+Function.SQLL.HotRollback {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        jn = StringConcat(path, "-journal")
+        jsz = SQLL.PathSize(jn)
+        IfCondition LessEqual(jsz, 28) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLL.ReservedHeld(), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLL.Wait(4), 0) ThenBlock: { ReturnValue(-1) }
+        jfd = SystemCall(2, jn, 0, 0)
+        IfCondition LessThan(jfd, 0) ThenBlock: {
+            SQLL.Down(1)
+            ReturnValue(1)
+        }
+        jsz = SQLL.FileSize(jfd)
+        buf = Allocate(Add(jsz, 8))
+        got = SQLL.PreadAll(jfd, buf, jsz, 0)
+        SystemCall(3, jfd)
+        IfCondition LessThan(got, 28) ThenBlock: {
+            Deallocate(buf, Add(jsz, 8))
+            SQLL.Down(1)
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(SQLL.MagicOk(buf), 0) ThenBlock: {
+            // Zeroed or foreign header: not a hot journal.
+            Deallocate(buf, Add(jsz, 8))
+            SQLL.Down(1)
+            ReturnValue(1)
+        }
+        off = 0
+        first = 1
+        orig = -1
+        psz = 0
+        bad = 0
+        WhileLoop And(LessEqual(Add(off, 28), got), EqualTo(bad, 0)) {
+            IfCondition EqualTo(SQLL.MagicOk(Add(buf, off)), 0) ThenBlock: { BreakLoop }
+            nrec = SQLF.Be32(buf, Add(off, 8))
+            nonce = SQLF.Be32(buf, Add(off, 12))
+            dbsz = SQLF.Be32(buf, Add(off, 16))
+            sect = SQLF.Be32(buf, Add(off, 20))
+            p2 = SQLF.Be32(buf, Add(off, 24))
+            IfCondition Or(LessThan(sect, 512), GreaterThan(sect, 65536)) ThenBlock: { BreakLoop }
+            IfCondition Or(LessThan(p2, 512), GreaterThan(p2, 65536)) ThenBlock: { BreakLoop }
+            IfCondition EqualTo(first, 1) ThenBlock: {
+                orig = dbsz
+                psz = p2
+                first = 0
+            }
+            IfCondition NotEqual(p2, psz) ThenBlock: { BreakLoop }
+            rec = Add(off, sect)
+            IfCondition EqualTo(nrec, 4294967295) ThenBlock: {
+                nrec = Divide(Subtract(got, rec), Add(psz, 8))
+            }
+            i = 0
+            WhileLoop And(LessThan(i, nrec), EqualTo(bad, 0)) {
+                IfCondition GreaterThan(Add(rec, Add(psz, 8)), got) ThenBlock: {
+                    bad = 2
+                } ElseBlock: {
+                    pg = SQLF.Be32(buf, rec)
+                    data = Add(buf, Add(rec, 4))
+                    ck = SQLF.Be32(buf, Add(rec, Add(4, psz)))
+                    IfCondition NotEqual(SQLL.Cksum(nonce, data, psz), ck) ThenBlock: {
+                        bad = 2
+                    } ElseBlock: {
+                        IfCondition GreaterThan(pg, 0) ThenBlock: {
+                            ok = SQLL.PwriteAll(SQLL.fd, data, psz, Multiply(Subtract(pg, 1), psz))
+                            IfCondition EqualTo(ok, 0) ThenBlock: { bad = 1 }
+                        }
+                        rec = Add(rec, Add(psz, 8))
+                        i = Add(i, 1)
+                    }
+                }
+            }
+            // The next segment header starts at a sector boundary.
+            off = Multiply(Divide(Add(rec, Subtract(sect, 1)), sect), sect)
+            IfCondition EqualTo(nrec, 0) ThenBlock: { BreakLoop }
+        }
+        Deallocate(buf, Add(jsz, 8))
+        IfCondition EqualTo(bad, 1) ThenBlock: { ReturnValue(0) }
+        IfCondition GreaterEqual(orig, 0) ThenBlock: {
+            SystemCall(77, SQLL.fd, Multiply(orig, psz))
+        }
+        SystemCall(74, SQLL.fd)
+        SystemCall(87, jn)
+        SQLL.DirSync(path)
+        SQLL.Down(1)
+        ReturnValue(1)
+    }
+}
+
+Function.SQLL.PageEq {
+    Input: a: Address
+    Input: b: Address
+    Input: n: Integer
+    Output: Integer
+    Body: {
+        i = 0
+        WhileLoop LessThan(i, n) {
+            IfCondition NotEqual(RDMEM_64(a, i), RDMEM_64(b, i)) ThenBlock: { ReturnValue(0) }
+            i = Add(i, 8)
+        }
+        ReturnValue(1)
+    }
+}
+
+// Write SQLF's pages to the database in place. 1 ok, 0 I/O error, -1 busy.
+Function.SQLL.Commit {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        SQLL.busy = 0
+        IfCondition EqualTo(SQLL.Wait(4), 0) ThenBlock: {
+            SQLL.busy = 1
+            ReturnValue(-1)
+        }
+        ps = SQLF.ps
+        newn = SQLF.npages
+        oldsz = SQLL.FileSize(SQLL.fd)
+        IfCondition LessThan(oldsz, 0) ThenBlock: { ReturnValue(0) }
+        oldn = Divide(oldsz, ps)
+        // An old file with another page size is replaced wholesale.
+        IfCondition GreaterEqual(oldsz, 100) ThenBlock: {
+            h = Allocate(100)
+            SQLL.PreadAll(SQLL.fd, h, 100, 0)
+            ops = SQLF.Be16(h, 16)
+            Deallocate(h, 100)
+            IfCondition EqualTo(ops, 1) ThenBlock: { ops = 65536 }
+            IfCondition NotEqual(ops, ps) ThenBlock: { oldn = 0 }
+        }
+        old = 0
+        IfCondition GreaterThan(oldn, 0) ThenBlock: {
+            old = Allocate(Multiply(oldn, ps))
+            SQLL.PreadAll(SQLL.fd, old, Multiply(oldn, ps), 0)
+        }
+        maxn = newn
+        IfCondition GreaterThan(oldn, maxn) ThenBlock: { maxn = oldn }
+        dirty = Array.Create(Add(maxn, 1))
+        jpages = Array.Create(Add(maxn, 1))
+        pg = 1
+        WhileLoop LessEqual(pg, maxn) {
+            IfCondition LessEqual(pg, oldn) ThenBlock: {
+                op = Add(old, Multiply(Subtract(pg, 1), ps))
+                same = 0
+                IfCondition LessEqual(pg, newn) ThenBlock: { same = SQLL.PageEq(op, SQLF.Page(pg), ps) }
+                IfCondition EqualTo(same, 0) ThenBlock: {
+                    Array.Push(jpages, pg)
+                    IfCondition LessEqual(pg, newn) ThenBlock: { Array.Push(dirty, pg) }
+                }
+            } ElseBlock: {
+                Array.Push(dirty, pg)
+            }
+            pg = Add(pg, 1)
+        }
+        nj = Array.Size(jpages)
+        jn = StringConcat(path, "-journal")
+        IfCondition GreaterThan(nj, 0) ThenBlock: {
+            jlen = Add(512, Multiply(nj, Add(ps, 8)))
+            jb = Allocate(jlen)
+            MemorySet(jb, 0, 512)
+            SQLF.PutBE32(jb, 0, 3654616569)
+            SQLF.PutBE32(jb, 4, 547447767)
+            SQLF.PutBE32(jb, 8, 0)
+            rnd = Allocate(8)
+            WRMEM_64(rnd, 0)
+            SystemCall(318, rnd, 4, 0)
+            nonce = BitwiseAnd(RDMEM_64(rnd), 4294967295)
+            Deallocate(rnd, 8)
+            SQLF.PutBE32(jb, 12, nonce)
+            SQLF.PutBE32(jb, 16, oldn)
+            SQLF.PutBE32(jb, 20, 512)
+            SQLF.PutBE32(jb, 24, ps)
+            at = 512
+            k = 0
+            WhileLoop LessThan(k, nj) {
+                jp = Array.Get(jpages, k)
+                src = Add(old, Multiply(Subtract(jp, 1), ps))
+                SQLF.PutBE32(jb, at, jp)
+                MemoryCopy(Add(jb, Add(at, 4)), src, ps)
+                SQLF.PutBE32(jb, Add(at, Add(4, ps)), SQLL.Cksum(nonce, src, ps))
+                at = Add(at, Add(ps, 8))
+                k = Add(k, 1)
+            }
+            jfd = SystemCall(2, jn, 578, 420)
+            IfCondition LessThan(jfd, 0) ThenBlock: {
+                Deallocate(jb, jlen)
+                IfCondition NotEqual(old, 0) ThenBlock: { Deallocate(old, Multiply(oldn, ps)) }
+                ReturnValue(0)
+            }
+            okj = SQLL.PwriteAll(jfd, jb, jlen, 0)
+            SystemCall(74, jfd)
+            // nRec goes in only after the records are durable (SQLite order).
+            nb = Allocate(8)
+            SQLF.PutBE32(nb, 0, nj)
+            okn = SQLL.PwriteAll(jfd, nb, 4, 8)
+            Deallocate(nb, 8)
+            SystemCall(74, jfd)
+            SystemCall(3, jfd)
+            Deallocate(jb, jlen)
+            SQLL.DirSync(path)
+            IfCondition Or(EqualTo(okj, 0), EqualTo(okn, 0)) ThenBlock: {
+                SystemCall(87, jn)
+                IfCondition NotEqual(old, 0) ThenBlock: { Deallocate(old, Multiply(oldn, ps)) }
+                ReturnValue(0)
+            }
+        }
+        IfCondition NotEqual(old, 0) ThenBlock: { Deallocate(old, Multiply(oldn, ps)) }
+        nd = Array.Size(dirty)
+        d = 0
+        WhileLoop LessThan(d, nd) {
+            wp = Array.Get(dirty, d)
+            okw = SQLL.PwriteAll(SQLL.fd, SQLF.Page(wp), ps, Multiply(Subtract(wp, 1), ps))
+            // On failure the journal stays behind and the next open rolls back.
+            IfCondition EqualTo(okw, 0) ThenBlock: { ReturnValue(0) }
+            d = Add(d, 1)
+        }
+        IfCondition LessThan(newn, oldn) ThenBlock: { SystemCall(77, SQLL.fd, Multiply(newn, ps)) }
+        IfCondition NotEqual(SystemCall(74, SQLL.fd), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition GreaterThan(nj, 0) ThenBlock: {
+            SystemCall(87, jn)
+            SQLL.DirSync(path)
+        }
+        Array.Destroy(dirty)
+        Array.Destroy(jpages)
+        SQLL.NoteFile()
+        SQLL.Down(1)
+        ReturnValue(1)
+    }
+}
+
+// Commit only the listed pages (the in-place delta path). Same protocol as
+// SQLL.Commit: EXCLUSIVE, journal the original of every listed page that
+// exists in the file and changed, sync, write, sync, delete the journal.
+// The file never shrinks here (freed pages go to the freelist).
+Function.SQLL.CommitSome {
+    Input: path: Address
+    Input: list: Address
+    Output: Integer
+    Body: {
+        SQLL.busy = 0
+        IfCondition EqualTo(SQLL.Wait(4), 0) ThenBlock: {
+            SQLL.busy = 1
+            ReturnValue(-1)
+        }
+        ps = SQLF.ps
+        oldsz = SQLL.FileSize(SQLL.fd)
+        IfCondition LessThan(oldsz, 0) ThenBlock: { ReturnValue(0) }
+        oldn = Divide(oldsz, ps)
+        n = Array.Size(list)
+        jpages = Array.Create(Add(n, 1))
+        wpages = Array.Create(Add(n, 1))
+        olen = Multiply(Add(n, 1), ps)
+        olds = Allocate(olen)
+        nj = 0
+        k = 0
+        WhileLoop LessThan(k, n) {
+            pg = Array.Get(list, k)
+            IfCondition And(GreaterThan(pg, 0), LessEqual(pg, SQLF.npages)) ThenBlock: {
+                IfCondition LessEqual(pg, oldn) ThenBlock: {
+                    dst = Add(olds, Multiply(nj, ps))
+                    got = SQLL.PreadAll(SQLL.fd, dst, ps, Multiply(Subtract(pg, 1), ps))
+                    IfCondition LessThan(got, ps) ThenBlock: {
+                        Deallocate(olds, olen)
+                        ReturnValue(0)
+                    }
+                    IfCondition EqualTo(SQLL.PageEq(dst, SQLF.Page(pg), ps), 0) ThenBlock: {
+                        Array.Push(jpages, pg)
+                        Array.Push(wpages, pg)
+                        nj = Add(nj, 1)
+                    }
+                } ElseBlock: {
+                    Array.Push(wpages, pg)
+                }
+            }
+            k = Add(k, 1)
+        }
+        jn = StringConcat(path, "-journal")
+        IfCondition GreaterThan(nj, 0) ThenBlock: {
+            jlen = Add(512, Multiply(nj, Add(ps, 8)))
+            jb = Allocate(jlen)
+            MemorySet(jb, 0, 512)
+            SQLF.PutBE32(jb, 0, 3654616569)
+            SQLF.PutBE32(jb, 4, 547447767)
+            SQLF.PutBE32(jb, 8, 0)
+            rnd = Allocate(8)
+            WRMEM_64(rnd, 0)
+            SystemCall(318, rnd, 4, 0)
+            nonce = BitwiseAnd(RDMEM_64(rnd), 4294967295)
+            Deallocate(rnd, 8)
+            SQLF.PutBE32(jb, 12, nonce)
+            SQLF.PutBE32(jb, 16, oldn)
+            SQLF.PutBE32(jb, 20, 512)
+            SQLF.PutBE32(jb, 24, ps)
+            at = 512
+            j = 0
+            WhileLoop LessThan(j, nj) {
+                jp = Array.Get(jpages, j)
+                src = Add(olds, Multiply(j, ps))
+                SQLF.PutBE32(jb, at, jp)
+                MemoryCopy(Add(jb, Add(at, 4)), src, ps)
+                SQLF.PutBE32(jb, Add(at, Add(4, ps)), SQLL.Cksum(nonce, src, ps))
+                at = Add(at, Add(ps, 8))
+                j = Add(j, 1)
+            }
+            jfd = SystemCall(2, jn, 578, 420)
+            IfCondition LessThan(jfd, 0) ThenBlock: {
+                Deallocate(jb, jlen)
+                Deallocate(olds, olen)
+                ReturnValue(0)
+            }
+            okj = SQLL.PwriteAll(jfd, jb, jlen, 0)
+            SystemCall(74, jfd)
+            nb = Allocate(8)
+            SQLF.PutBE32(nb, 0, nj)
+            okn = SQLL.PwriteAll(jfd, nb, 4, 8)
+            Deallocate(nb, 8)
+            SystemCall(74, jfd)
+            SystemCall(3, jfd)
+            Deallocate(jb, jlen)
+            SQLL.DirSync(path)
+            IfCondition Or(EqualTo(okj, 0), EqualTo(okn, 0)) ThenBlock: {
+                SystemCall(87, jn)
+                Deallocate(olds, olen)
+                ReturnValue(0)
+            }
+        }
+        Deallocate(olds, olen)
+        nw = Array.Size(wpages)
+        w = 0
+        WhileLoop LessThan(w, nw) {
+            wp = Array.Get(wpages, w)
+            okw = SQLL.PwriteAll(SQLL.fd, SQLF.Page(wp), ps, Multiply(Subtract(wp, 1), ps))
+            IfCondition EqualTo(okw, 0) ThenBlock: { ReturnValue(0) }
+            w = Add(w, 1)
+        }
+        IfCondition NotEqual(SystemCall(74, SQLL.fd), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition GreaterThan(nj, 0) ThenBlock: {
+            SystemCall(87, jn)
+            SQLL.DirSync(path)
+        }
+        Array.Destroy(jpages)
+        Array.Destroy(wpages)
+        SQLL.NoteFile()
+        SQLL.Down(1)
+        ReturnValue(1)
+    }
+}
