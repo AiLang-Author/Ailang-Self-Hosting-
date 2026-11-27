@@ -91,7 +91,7 @@ The Display parser stays separate. The browser and the HTML5 library share one p
 
 `Librarys/HTML5/Library.HTML5.ailang` is the conformance parser (`HTML5.ParseBytes`, `HTML5.FragmentBytes`). It imports Mem, Tok, Ref, Tree, Dump, InBody, Mode, and Table. Tokenizer pieces are `HTML5Tok`, `HTML5TokMark`, `HTML5TokScript`, `HTML5TokTag`. Tree pieces include `HTML5Tree`, `HTML5Adopt`, `HTML5InBody`, `HTML5Mode`, `HTML5Table`, `HTML5Select`. Encoding is `HTML5Enc` (sniff), `HTML5Dec` / `HTML5DecMb` / `HTML5DecIx` / `HTML5DecLd` (decode), `HTML5Ec` / `HTML5EcMb` (encode). Loader is `HTML5Load` (pool `HPg`, functions `Pg.*`). Serializer is `HTML5Ser`. Named characters are `HTML5Ent` plus `HTML5EntA`, `HTML5EntB`, `HTML5EntC`.
 
-`Librarys/HTML5/`, `Librarys/Deflate/`, `Librarys/URL/`, and `Librarys/WebSocket/` are untracked on `master` as of this writing. They are in the working tree. They are not in the last pushed commit.
+`Librarys/HTML5/`, `Librarys/Deflate/`, `Librarys/URL/`, and `Librarys/WebSocket/` are in the repo. `Librarys/Deflate` is what HTTP gzip and PNG IDAT call.
 
 ## Conformance runners
 
