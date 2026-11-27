@@ -27,8 +27,9 @@ The old plan `Librarys/Browser/Ailang Native Browser — Full Implementat` is re
 | `Librarys/Browser/Library.HTTPChunked.ailang` | 217 | Chunked bodies |
 | `Librarys/Browser/Library.HTTPCookie.ailang` | 358 | Cookie jar |
 | `Librarys/Browser/Library.HTTPGzip.ailang` | 118 | Content-Encoding gzip (RFC 1952) and deflate (RFC 1950) via `Librarys/Deflate` |
-| `Librarys/Browser/Library.HTMLTokenizer.ailang` | 1805 | Shell tokenizer. Flat token stream. |
-| `Librarys/Browser/Library.HTMLDom.ailang` | 1431 | Parent-stack DOM. Not an HTML5 insertion-mode tree builder. |
+| `Librarys/Browser/Library.HTML5Dom.ailang` | bridge | `DOM_ParseHTML5`. HTML5 tree copied into the DOM pool. |
+| `Librarys/Browser/Library.HTMLTokenizer.ailang` | 1805 | Old tokenizer. Not used for page loads. |
+| `Librarys/Browser/Library.HTMLDom.ailang` | 1431 | DOM node pool the layout and JS bridge walk. |
 | `Librarys/Browser/Library.CSSParse.ailang` | 2647 | Stylesheet parser |
 | `Librarys/Browser/Library.HTMLLayout.ailang` | 751 | Layout orchestrator. Draw-command list. |
 | `Librarys/Browser/Library.HTMLRender.ailang` | 455 | Paint |
@@ -74,15 +75,19 @@ Images are decoded from layout, not from `browser_ipc` itself:
 
 Files still over the ~2000-line preference: `Library.CSSParse.ailang` (2647). `Library.HTMLLayoutColorAdv.ailang` is 1605.
 
-## Three HTML parsers
+## HTML parsers
 
-Do not merge these.
+The Display parser stays separate. The browser and the HTML5 library share one parse.
 
-| Path | Who calls it |
+| Path | Role |
 |---|---|
-| `Librarys/Browser/Library.HTMLTokenizer.ailang` and `Library.HTMLDom.ailang` | `Applications/browser_ipc.ailang` and the layout stack |
-| `Librarys/HTML5/` | html5lib runners under `dev/conform/`. Not imported by `browser_ipc` or by Display. |
-| `Librarys/Display/Content/Library.HTMLParse.ailang` | Display UI. Leave it in place. |
+| `Librarys/HTML5/` | The parser. html5lib runners call it directly. |
+| `Librarys/Browser/Library.HTML5Dom.ailang` | `DOM_ParseHTML5` projects that tree into the browser DOM pool. `Applications/browser_ipc.ailang` calls this. |
+| `Librarys/Browser/Library.HTMLDom.ailang` | Node pool layout, JS, and CSS already use (`DOM_GetTag`, `DOM_GetAttr`, and the rest). |
+| `Librarys/Browser/Library.HTMLTokenizer.ailang` | Old shell tokenizer. `DOM_ParseString` and `JS-tests/html5lib_harness.ailang` still use it. The browser does not. |
+| `Librarys/Display/Content/Library.HTMLParse.ailang` | Display UI. Do not retarget it. |
+
+`DOM_ParseHTML5` parses with scripting on. It copies elements, text, comments, and attributes into the existing DOM pool. A `template` element's content fragment is copied as that element's children, because the shell has no `.content` object. Doctype nodes are not copied. The HTML5 parser inserts `html`, `head`, and `body`, which the old tokenizer did not.
 
 `Librarys/HTML5/Library.HTML5.ailang` is the conformance parser (`HTML5.ParseBytes`, `HTML5.FragmentBytes`). It imports Mem, Tok, Ref, Tree, Dump, InBody, Mode, and Table. Tokenizer pieces are `HTML5Tok`, `HTML5TokMark`, `HTML5TokScript`, `HTML5TokTag`. Tree pieces include `HTML5Tree`, `HTML5Adopt`, `HTML5InBody`, `HTML5Mode`, `HTML5Table`, `HTML5Select`. Encoding is `HTML5Enc` (sniff), `HTML5Dec` / `HTML5DecMb` / `HTML5DecIx` / `HTML5DecLd` (decode), `HTML5Ec` / `HTML5EcMb` (encode). Loader is `HTML5Load` (pool `HPg`, functions `Pg.*`). Serializer is `HTML5Ser`. Named characters are `HTML5Ent` plus `HTML5EntA`, `HTML5EntB`, `HTML5EntC`.
 
@@ -130,4 +135,5 @@ Not imported by `browser_ipc`:
 - A function existing (`LY__ParseBoxShorthand`, `LY__LayoutFloat`, `IMG_DecodePNG`, fetch handler id 140) means the code is present. It does not mean a page or a conformance suite passes.
 - HTML5, URLEnc, Deflate, and WebSocket have runners and fixture files. They do not have a result log in the repo.
 - The last recorded JS score is in `JSVM.md`. It is older than the JS sources' timestamps.
-- Display's `Library.HTMLParse.ailang` is a third parser. Do not retarget display callers at `Librarys/HTML5` or at the browser tokenizer as part of unrelated work.
+- Display's `Library.HTMLParse.ailang` stays the OS parser. Do not retarget it.
+- `Applications/browser_ipc.ailang` imports `HTML5Dom`, which imports `Librarys/HTML5`. The current `ailang.x` also fails to compile `browser_ipc` without that import: `Emit_AddRegReg` calls missing `Optimize_ScanClobberReg`. The bridge itself compiles and runs.
