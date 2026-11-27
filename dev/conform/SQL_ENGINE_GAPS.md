@@ -880,3 +880,98 @@ sqllogictest gate on the final Round 9 build (4 workers, 631 s): 622 files,
 - RIGHT and FULL joins.
 - The whole database is decoded into memory on open.
 - Files over 1 GB. No `pragma` support. ORDER BY does not use the lookup.
+
+## Round 10b (Claude, 2026-11-27): performance pass
+
+Benchmark: 200k rows on /dev/shm against sqlite3, with each workload repeated
+in one process.
+
+| Change | Before | After |
+|---|---|---|
+| ORDER BY: `SQL.SortRows` was an insertion sort, O(n²). It is now a merge sort. | several minutes | about 1.3 s for a full sort |
+| Sort keys (value and collation per term) are worked out once per row in `SQL.OrderKeys`, not on every comparison. Two integers or two reals are compared directly. | — | — |
+| ORDER BY … LIMIT k (k ≤ 1024): only the best k rows are kept. `SQL.Limited` passes the hint as SQLS.topn / SQLS.topk. | 1.6 s | 0.36 s (the scan alone is 0.23 s) |
+| `SQL.CachedRows` no longer builds frame hashes for the first FROM item, which is never probed. Before, every single-table query hashed every column of every row. | 0.55 s per full-scan aggregate | 0.26 s |
+
+- `SQL.MemCmp` checks the common prefix with the SSE2 `MemCompare` and
+  falls back to the byte loop only when the prefix differs.
+
+**Fixed (found by the new sortz.py; both predate this round)**
+- DISTINCT, UNION, GROUP BY and count(DISTINCT) gave wrong results.
+  - Reals were keyed by their 15-digit display text, so distinct reals
+    merged: 3000 random doubles came out as 2581.
+  - Integers above 2^53 went through a double, so 2^53 and 2^53+1 merged.
+  - The new `SQL.ValKey` keys integers exactly and non-whole reals by their
+    bits. Whole reals still match integers (1 = 1.0). `SQL.Canon` stays as
+    the display form.
+- An aggregate in ORDER BY (`order by count(*)`) failed with "aggregate". Each
+  output row now carries its group (SQLS.sgrp) while its sort key is
+  evaluated.
+
+**Checked (final build including lazy open and seek, both compilers)**
+- sqllogictest: 622 files, 5,939,879 tests, 0 errors, 1,480,844 skipped
+  (621 s and 602 s; was 678 s and 775 s). The performance pass alone: 526 s
+  and 632 s.
+- fuzz.py seeds 64000–64300, 65000–65300 and 66000–66300: 1,800 ok.
+- jnz: 95 seeds clean.
+- sortz.py (new): 142 seeds, exact row order.
+- lazyz.py (new): 132 seeds clean.
+- cmpz, rngz, shadow, dtz, dfz, dfz2, fnz: 0 bad.
+- walt: ALL OK. kill: 10/10 per mode. k32: 0 mismatches. conc / rdr:
+  monotonic, no journal left.
+- walconc: integrity ok. The reader check shows the WAL snapshot issue listed
+  below, which predates this round.
+
+**Lazy open**
+- A table's rows are decoded the first time they are used, through
+  `SQL.TabRows` / `SQL.TabRowids`. Table struct slot +88 holds the root page
+  until then.
+- Opening an 8.5 MB, 200k-row file and running `select 1` takes 0.07 s (was
+  0.41 s).
+- These statements decode every pending table first (`SQL.LoadAll`), so the
+  page image is never changed under a table that is not decoded yet:
+  - every statement other than a query;
+  - CloneTab (snapshots).
+- These are still decoded at open:
+  - WAL databases (pages come through the wal-index);
+  - tables with generated columns (decoding evaluates them).
+- Decoding is faster. Text and blob records are copied once (they were copied
+  twice). The serial-type array is reused. FillGen is skipped for tables
+  without generated columns. HeapStr uses a block copy. First touch of the
+  200k-row table: 0.32 s (was 0.47 s).
+- B-tree seek: `rowid = x` or `INTEGER PRIMARY KEY = x` on a table not
+  decoded yet descends the b-tree (`SQLF.Seek`) and decodes that one row.
+  The probe uses the same integer conversion as the lookup path.
+  - Point query on a cold 200k-row table: 0.08 s for the whole process,
+    including open (was 0.32 s).
+  - After 256 seeks since open, tables are decoded instead. A table queried
+    that often belongs in memory, and this bounds what the sought rows keep.
+- lazyz.py (new) mixes the following on tables in different load states,
+  then compares results, outcomes, contents and integrity_check with
+  sqlite3: queries, rowid point lookups, writes, INSERT ... SELECT across
+  tables, DROP, CREATE INDEX and transactions.
+
+**Still open (performance)**
+- A table queried in any way other than a rowid equality is decoded in full
+  on first use: about 1.25 µs per row.
+- Seeking through sqlite's on-disk index b-trees needs record comparison with
+  affinity and collation. That is the next step toward full cursors.
+- Every row allocates a frame, and column names are found by string compare
+  on every row. Columns should be resolved once per statement. A
+  pointer-keyed cache is unsafe because bump memory is reused mid-statement.
+- Full-scan aggregates are about 6–10× slower than sqlite. Index point
+  lookups are about 6× slower.
+
+**Still open (concurrency), found this round, predates it**
+- WAL mode: while our engine commits, a concurrent sqlite3 reader can see a
+  snapshot whose table and index disagree. quick_check reports "wrong # of
+  entries in index tv". The final file always passes integrity_check.
+  - Seen under load in walconc.py run mode: about 1 in 30–120 runs, on the
+    committed build (5afd21b6) and on this one.
+  - Likely a publication-order problem in the WAL writer: a reader picks up
+    a snapshot before the commit is complete.
+
+**Still open (SQL)**
+- The `expr COLLATE name` operator is not parsed. It fails as a statement
+  error, including in ORDER BY.
+- ALTER TABLE is not supported (statement error).

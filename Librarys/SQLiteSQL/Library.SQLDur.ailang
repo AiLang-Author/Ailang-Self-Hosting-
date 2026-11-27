@@ -62,10 +62,10 @@ Function.SQL.CloneTab {
     Input: src: Address
     Output: Address
     Body: {
-        t = Allocate(88)
-        MemorySet(t, 0, 88)
-        MemoryCopy(t, src, 88)
         ra = SQL.TabRows(src)
+        t = Allocate(96)
+        MemorySet(t, 0, 96)
+        MemoryCopy(t, src, 96)
         ia = SQL.TabRowids(src)
         ka = SQL.TabKeys(src)
         rows = SQL.CopyArray(ra)
@@ -1502,7 +1502,11 @@ Function.SQL.ReadSers {
     Body: {
         hs = SQLF.VarGet(pay, 0)
         at = SQLF.vnext
-        sers = Array.Create(8)
+        // One scratch array, reused: callers finish with it before the next
+        // record is read.
+        IfCondition EqualTo(SQLS.sers, 0) ThenBlock: { SQLS.sers = Array.Create(16) }
+        sers = SQLS.sers
+        WRMEM_64(sers, 16, 0)
         WhileLoop LessThan(at, hs) {
             st = SQLF.VarGet(pay, at)
             at = SQLF.vnext
@@ -1544,15 +1548,24 @@ Function.SQL.TakeVal {
         }
         n2 = SQLF.SerSize(st)
         buf = Allocate(Add(n2, 1))
-        MemorySet(buf, 0, Add(n2, 1))
+        WRMEM_8(buf, n2, 0)
         IfCondition GreaterThan(n2, 0) ThenBlock: {
             src = Add(pay, SQLF.bpos)
             MemoryCopy(buf, src, n2)
         }
         SQLF.bpos = Add(SQLF.bpos, n2)
         odd = Modulo(st, 2)
-        IfCondition EqualTo(odd, 1) ThenBlock: { ReturnValue(SQL.TextH(buf)) }
-        ReturnValue(SQL.BlobH(buf, n2))
+        // The buffer becomes the value (TextH/BlobH would copy it again).
+        IfCondition EqualTo(odd, 1) ThenBlock: {
+            tv = SQL.VHeap(SQLV.TEXT)
+            WRMEM_64(tv, 16, buf)
+            WRMEM_64(tv, 8, StringLength(buf))
+            ReturnValue(tv)
+        }
+        bv = SQL.VHeap(SQLV.BLOB)
+        WRMEM_64(bv, 8, n2)
+        WRMEM_64(bv, 16, buf)
+        ReturnValue(bv)
     }
 }
 
@@ -1623,7 +1636,7 @@ Function.SQL.DecodeRow {
             SQL.SkipSer(st3)
             si = Add(si, 1)
         }
-        SQL.FillGen(tbl, vals)
+        IfCondition NotEqual(SQLS.nogen, tbl) ThenBlock: { SQL.FillGen(tbl, vals) }
         ReturnValue(vals)
     }
 }
@@ -1640,9 +1653,75 @@ Function.SQL.LoadRow {
     }
 }
 
+// 1 when tbl has a generated column.
+Function.SQL.HasGen {
+    Input: tbl: Address
+    Output: Integer
+    Body: {
+        i = 0
+        WhileLoop LessThan(i, SQL.ColCount(tbl)) {
+            IfCondition EqualTo(SQL.IsGen(SQL.ColAt(tbl, i)), 1) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// Decode the rows of a table opened lazily, from the page image read at
+// open. Nothing has changed that image yet: every statement other than a
+// query decodes all pending tables first (SQL.LoadAll).
+Function.SQL.LazyRows {
+    Input: tbl: Address
+    Body: {
+        root = RDMEM_64(tbl, 88)
+        IfCondition EqualTo(root, 0) ThenBlock: { ReturnValue(0) }
+        WRMEM_64(tbl, 88, 0)
+        SQLS.npend = Subtract(SQLS.npend, 1)
+        sverr = SQLF.err
+        cells = SQLF.Walk(root)
+        IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
+            SQL.Fail("malformed")
+            ReturnValue(0)
+        }
+        SQLF.err = sverr
+        // only tables without generated columns are opened lazily
+        svng = SQLS.nogen
+        SQLS.nogen = tbl
+        r = 0
+        nr = Array.Size(cells)
+        WhileLoop LessThan(r, nr) {
+            rc = Array.Get(cells, r)
+            rid = RDMEM_64(rc)
+            rv = SQL.DecodeRow(tbl, RDMEM_64(rc, 8), RDMEM_64(rc, 16), rid)
+            Array.Push(RDMEM_64(tbl, 24), rv)
+            Array.Push(RDMEM_64(tbl, 32), rid)
+            r = Add(r, 1)
+        }
+        SQLS.nogen = svng
+    }
+}
+
+// Decode every table still pending (before anything but a query runs).
+Function.SQL.LoadAll {
+    Body: {
+        IfCondition LessEqual(SQLS.npend, 0) ThenBlock: { ReturnValue(0) }
+        ks = Hash.Keys(SQLS.tabs)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(ks)) {
+            t = Hash.Get(SQLS.tabs, Array.Get(ks, i))
+            IfCondition NotEqual(t, 0) ThenBlock: { SQL.LazyRows(t) }
+            i = Add(i, 1)
+        }
+        Array.Destroy(ks)
+        SQLS.npend = 0
+    }
+}
+
 Function.SQL.LoadDB {
     Output: Integer
     Body: {
+        SQLS.npend = 0
+        SQLS.nseek = 0
         cells = SQLF.Walk(1)
         IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
             SQL.Fail("malformed")
@@ -1719,7 +1798,15 @@ Function.SQL.LoadDB {
                         ReturnValue(0)
                     }
                     root2 = RDMEM_64(slot2, 24)
-                    rows = SQLF.Walk(root2)
+                    // Lazy open: rows are decoded on first use (SQL.LazyRows)
+                    // unless decoding evaluates generated columns.
+                    IfCondition And(GreaterThan(root2, 1), EqualTo(SQL.HasGen(tbl), 0)) ThenBlock: {
+                        WRMEM_64(tbl, 88, root2)
+                        SQLS.npend = Add(SQLS.npend, 1)
+                        root2 = 0
+                    }
+                    rows = Array.Create(1)
+                    IfCondition NotEqual(root2, 0) ThenBlock: { rows = SQLF.Walk(root2) }
                     IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
                         SQL.Fail("malformed")
                         ReturnValue(0)
@@ -1818,6 +1905,8 @@ Function.SQL.LoadFile {
             SQLS.loading = 0
             ReturnValue(0)
         }
+        // WAL pages come through the wal-index: decode everything now.
+        IfCondition Or(NotEqual(SQLF.walon, 0), EqualTo(SQLW.on, 1)) ThenBlock: { SQL.LoadAll() }
         SQLD.TempRestore(tstash)
         SQLS.chg = 0
         SQLS.ddl = 0
