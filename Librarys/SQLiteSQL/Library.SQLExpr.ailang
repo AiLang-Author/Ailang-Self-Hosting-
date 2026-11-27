@@ -133,6 +133,7 @@ Function.SQL.ScanInto {
         nm = RDMEM_64(SQLS.scratch, 8)
         qual = RDMEM_64(SQLS.scratch)
         bare = SQL.Bare(qual)
+        SQLS.lfi = -1
         i = 0
         n = Array.Size(bind)
         WhileLoop LessThan(i, n) {
@@ -148,6 +149,8 @@ Function.SQL.ScanInto {
                         IfCondition EqualTo(st, 0) ThenBlock: {
                             st = 1
                             val = Array.Get(RDMEM_64(fr, 8), c)
+                            SQLS.lfi = i
+                            SQLS.lcol = c
                         } ElseBlock: {
                             st = 2
                         }
@@ -186,6 +189,7 @@ Function.SQL.Lookup {
     Body: {
         WRMEM_64(SQLS.scratch, qual)
         WRMEM_64(SQLS.scratch, 8, name)
+        SQLS.lhit = 0
         SQL.ScanInto(SQLS.scope)
         st = RDMEM_64(SQLS.scratch)
         val = RDMEM_64(SQLS.scratch, 8)
@@ -193,7 +197,10 @@ Function.SQL.Lookup {
             SQL.Fail("ambiguous column")
             ReturnValue(0)
         }
-        IfCondition EqualTo(st, 1) ThenBlock: { ReturnValue(val) }
+        IfCondition EqualTo(st, 1) ThenBlock: {
+            SQLS.lhit = 1
+            ReturnValue(val)
+        }
         cell = SQLS.outer
         WhileLoop NotEqual(cell, 0) {
             WRMEM_64(SQLS.scratch, qual)
@@ -216,6 +223,110 @@ Function.SQL.Lookup {
     }
 }
 
+// ------------------------------------------------ column resolution cache
+// A column reference resolved once per statement: node field F (slot 7)
+// holds 1 + its entry in SQLS.cc. An entry (CCW bytes) is
+//   +0 node, +8 bare (1 when unqualified), +16 frames in the scope,
+//   +24 frame index, +32 column, then per frame (at most CCF) its names
+//   array, alias, FROM-item id, NEW/OLD flag and USING list.
+// Those five fields decide how ScanInto resolves a name, so a scope with the
+// same fields resolves it the same way. Only nodes in the main arena are
+// cached, and SQL.EvalTruth drops the cache when it rewinds the arena below
+// the highest cached node (nodes made while a statement runs, such as a
+// trigger body's, can be freed and their addresses reused); so an entry's
+// node is always the node that was resolved.
+// Only unique matches in the innermost scope are cached; ambiguity, outer
+// references and rowid names always take the full lookup.
+// 1 when node n's cache entry holds for the current scope, with the frame
+// in SQLS.ccfr and the column in SQLS.cccol.
+Function.SQL.CcCheck {
+    Input: n: Address
+    Output: Integer
+    Body: {
+        bind = SQLS.scope
+        IfCondition EqualTo(bind, 0) ThenBlock: { ReturnValue(0) }
+        slot = RDMEM_64(n, 56)
+        IfCondition Or(LessEqual(slot, 0), GreaterThan(slot, SQLS.ccn)) ThenBlock: { ReturnValue(0) }
+        e = Add(SQLS.cc, Multiply(Subtract(slot, 1), 280))
+        IfCondition NotEqual(RDMEM_64(e), n) ThenBlock: { ReturnValue(0) }
+        nf = Array.Size(bind)
+        IfCondition NotEqual(RDMEM_64(e, 16), nf) ThenBlock: { ReturnValue(0) }
+        j = 0
+        WhileLoop LessThan(j, nf) {
+            fr = Array.Get(bind, j)
+            q = Add(e, Add(40, Multiply(j, 40)))
+            IfCondition NotEqual(RDMEM_64(fr), RDMEM_64(q)) ThenBlock: { ReturnValue(0) }
+            IfCondition NotEqual(RDMEM_64(fr, 16), RDMEM_64(q, 8)) ThenBlock: { ReturnValue(0) }
+            IfCondition NotEqual(RDMEM_64(fr, 24), RDMEM_64(q, 16)) ThenBlock: { ReturnValue(0) }
+            IfCondition NotEqual(RDMEM_64(fr, 48), RDMEM_64(q, 24)) ThenBlock: { ReturnValue(0) }
+            IfCondition NotEqual(RDMEM_64(fr, 64), RDMEM_64(q, 32)) ThenBlock: { ReturnValue(0) }
+            j = Add(j, 1)
+        }
+        // The node is the one registered (its memory has not been reused:
+        // SQL.EvalTruth drops the cache when it rewinds below a cached node),
+        // so its name and qualifier are the ones resolved.
+        SQLS.ccfr = Array.Get(bind, RDMEM_64(e, 24))
+        SQLS.cccol = RDMEM_64(e, 32)
+        ReturnValue(1)
+    }
+}
+
+Function.SQL.LookupC {
+    Input: n: Address
+    Output: Address
+    Body: {
+        IfCondition EqualTo(SQL.CcCheck(n), 1) ThenBlock: { ReturnValue(Array.Get(RDMEM_64(SQLS.ccfr, 8), SQLS.cccol)) }
+        bind = SQLS.scope
+        v = SQL.Lookup(SQL.B(n), SQL.A(n))
+        IfCondition And(EqualTo(SQLS.lhit, 1), And(GreaterEqual(SQLS.lfi, 0), EqualTo(SQLS.err, 0))) ThenBlock: {
+            SQL.CcPut(n, bind)
+        }
+        ReturnValue(v)
+    }
+}
+
+Function.SQL.CcPut {
+    Input: n: Address
+    Input: bind: Address
+    Body: {
+        IfCondition EqualTo(bind, 0) ThenBlock: { ReturnValue(0) }
+        nf = Array.Size(bind)
+        IfCondition GreaterThan(nf, 6) ThenBlock: { ReturnValue(0) }
+        // nodes in overflow chunks can be freed without a rewind: not cached
+        IfCondition Or(LessThan(n, SQLS.mem), GreaterEqual(n, Add(SQLS.mem, SQLS.cap))) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLS.cc, 0) ThenBlock: { SQLS.cc = Allocate(Multiply(512, 280)) }
+        IfCondition GreaterThan(n, SQLS.ccmax) ThenBlock: { SQLS.ccmax = n }
+        slot = RDMEM_64(n, 56)
+        reuse = 0
+        IfCondition And(GreaterThan(slot, 0), LessEqual(slot, SQLS.ccn)) ThenBlock: {
+            IfCondition EqualTo(RDMEM_64(Add(SQLS.cc, Multiply(Subtract(slot, 1), 280))), n) ThenBlock: { reuse = 1 }
+        }
+        IfCondition EqualTo(reuse, 0) ThenBlock: {
+            IfCondition GreaterEqual(SQLS.ccn, 512) ThenBlock: { ReturnValue(0) }
+            SQLS.ccn = Add(SQLS.ccn, 1)
+            slot = SQLS.ccn
+            WRMEM_64(n, 56, slot)
+        }
+        e = Add(SQLS.cc, Multiply(Subtract(slot, 1), 280))
+        WRMEM_64(e, 0, n)
+        WRMEM_64(e, 8, SQL.Bare(SQL.A(n)))
+        WRMEM_64(e, 16, nf)
+        WRMEM_64(e, 24, SQLS.lfi)
+        WRMEM_64(e, 32, SQLS.lcol)
+        j = 0
+        WhileLoop LessThan(j, nf) {
+            fr = Array.Get(bind, j)
+            q = Add(e, Add(40, Multiply(j, 40)))
+            WRMEM_64(q, 0, RDMEM_64(fr))
+            WRMEM_64(q, 8, RDMEM_64(fr, 16))
+            WRMEM_64(q, 16, RDMEM_64(fr, 24))
+            WRMEM_64(q, 24, RDMEM_64(fr, 48))
+            WRMEM_64(q, 32, RDMEM_64(fr, 64))
+            j = Add(j, 1)
+        }
+    }
+}
+
 Function.SQL.CanSee {
     Input: name: Address
     Input: qual: Address
@@ -234,7 +345,13 @@ Function.SQL.Ready {
     Body: {
         IfCondition EqualTo(n, 0) ThenBlock: { ReturnValue(1) }
         k = SQL.Kind(n)
-        IfCondition EqualTo(k, SQLK.COL) ThenBlock: { ReturnValue(SQL.CanSee(SQL.B(n), SQL.A(n))) }
+        IfCondition EqualTo(k, SQLK.COL) ThenBlock: {
+            // CanSee through the resolution cache
+            rv = SQL.LookupC(n)
+            IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(1) }
+            IfCondition EqualTo(rv, 0) ThenBlock: { ReturnValue(0) }
+            ReturnValue(1)
+        }
         IfCondition Or(EqualTo(k, SQLK.SELECT), EqualTo(k, SQLK.EXISTS)) ThenBlock: { ReturnValue(1) }
         IfCondition Or(EqualTo(k, SQLK.INT), Or(EqualTo(k, SQLK.REAL), Or(EqualTo(k, SQLK.TEXT), Or(EqualTo(k, SQLK.BLOB), EqualTo(k, SQLK.NULL))))) ThenBlock: { ReturnValue(1) }
         IfCondition EqualTo(k, SQLK.BIN) ThenBlock: {
@@ -388,6 +505,25 @@ Function.SQL.MetaFind {
     }
 }
 
+// Affinity of column c of frame fr (as LookupAff gives for a match).
+Function.SQL.FrameAff {
+    Input: fr: Address
+    Input: c: Integer
+    Output: Integer
+    Body: {
+        IfCondition NotEqual(RDMEM_64(fr, 48), 0) ThenBlock: { ReturnValue(SQLA.NONE) }
+        tbl = RDMEM_64(fr, 32)
+        IfCondition EqualTo(tbl, 0) ThenBlock: {
+            affs = RDMEM_64(fr, 56)
+            IfCondition NotEqual(affs, 0) ThenBlock: {
+                IfCondition LessThan(c, Array.Size(affs)) ThenBlock: { ReturnValue(Array.Get(affs, c)) }
+            }
+            ReturnValue(SQLA.NONE)
+        }
+        ReturnValue(SQL.ColAff(SQL.ColAt(tbl, c)))
+    }
+}
+
 Function.SQL.LookupAff {
     Input: name: Address
     Input: qual: Address
@@ -447,6 +583,11 @@ Function.SQL.ExprColl {
     Body: {
         IfCondition EqualTo(n, 0) ThenBlock: { ReturnValue(-1) }
         IfCondition EqualTo(SQL.Kind(n), SQLK.COL) ThenBlock: {
+            IfCondition EqualTo(SQL.CcCheck(n), 1) ThenBlock: {
+                ctb = RDMEM_64(SQLS.ccfr, 32)
+                IfCondition EqualTo(ctb, 0) ThenBlock: { ReturnValue(SQL.FrameColl(SQLS.ccfr, SQLS.cccol)) }
+                ReturnValue(SQL.ColColl(SQL.ColAt(ctb, SQLS.cccol)))
+            }
             ReturnValue(SQL.LookupColl(SQL.B(n), SQL.A(n)))
         }
         ReturnValue(-1)
@@ -512,7 +653,10 @@ Function.SQL.AffOf {
     Body: {
         IfCondition EqualTo(n, 0) ThenBlock: { ReturnValue(SQLA.NONE) }
         k = SQL.Kind(n)
-        IfCondition EqualTo(k, SQLK.COL) ThenBlock: { ReturnValue(SQL.LookupAff(SQL.B(n), SQL.A(n))) }
+        IfCondition EqualTo(k, SQLK.COL) ThenBlock: {
+            IfCondition EqualTo(SQL.CcCheck(n), 1) ThenBlock: { ReturnValue(SQL.FrameAff(SQLS.ccfr, SQLS.cccol)) }
+            ReturnValue(SQL.LookupAff(SQL.B(n), SQL.A(n)))
+        }
         IfCondition EqualTo(k, SQLK.CAST) ThenBlock: { ReturnValue(SQL.Flags(n)) }
         ReturnValue(SQLA.NONE)
     }
@@ -1464,7 +1608,7 @@ Function.SQL.EvalCol {
     Input: n: Address
     Output: Address
     Body: {
-        v = SQL.Lookup(SQL.B(n), SQL.A(n))
+        v = SQL.LookupC(n)
         IfCondition And(EqualTo(v, 0), EqualTo(SQLS.err, 0)) ThenBlock: {
             // TRUE / FALSE are 1 / 0 unless a column has that name.
             qual = SQL.A(n)

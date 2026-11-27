@@ -956,9 +956,8 @@ in one process.
   on first use: about 1.25 µs per row.
 - Seeking through sqlite's on-disk index b-trees needs record comparison with
   affinity and collation. That is the next step toward full cursors.
-- Every row allocates a frame, and column names are found by string compare
-  on every row. Columns should be resolved once per statement. A
-  pointer-keyed cache is unsafe because bump memory is reused mid-statement.
+- Every row allocates a frame. Column resolution is now cached per statement
+  (Round 10d).
 - Full-scan aggregates are about 6–10× slower than sqlite. Index point
   lookups are about 6× slower.
 
@@ -1006,4 +1005,50 @@ runs no longer collide.
   40 no-linscan; was about 1 in 30–120). walconc kill: 20/20 integrity ok.
 - walt, walt2, k32, conc, rdr, lazyz: clean.
 - sqllogictest: 0 errors on both compilers.
+
+## Round 10d (Claude, 2026-11-27): column resolution once per statement
+
+**Before.** A column reference was resolved by name on every row. Every frame
+in scope was checked (USING, NEW/OLD, qualifier) and each column name was
+string-compared. A comparison did this three more times, for the value
+(`SQL.Lookup`), its affinity (`SQL.LookupAff`) and its collation
+(`SQL.LookupColl`). The join filter's `SQL.Ready` did it again through
+`SQL.CanSee`.
+
+**Now.** `SQL.CcCheck` / `SQL.LookupC` cache each COL node's resolution.
+- Node field F (slot 7) holds 1 + the node's entry in SQLS.cc.
+- An entry records the frame index and column, plus the scope's shape. Per
+  frame, the shape is its names array, alias, FROM-item id, NEW/OLD flag and
+  USING list. Those decide how ScanInto resolves a name, so a scope with the
+  same shape resolves it the same way.
+- A hit is pointer compares only. Value, affinity (`SQL.FrameAff`),
+  collation (`SQL.ExprColl`) and `SQL.Ready` all use it.
+- Only unique matches in the innermost scope are cached. Ambiguity, outer
+  references and rowid names take the full path.
+- Nodes in overflow chunks are not cached.
+- The cache is cleared per statement. `SQL.EvalTruth` drops it when it
+  rewinds the arena below the highest cached node, so an entry's node is
+  never a reused address.
+
+**GROUP BY.** With one term, the group key is the value key itself (no
+length-prefixed concatenation).
+
+**Timings** (200k rows, 5 runs including open):
+
+| Workload | Before | After |
+|---|---|---|
+| Full-scan aggregate | 1.63 s | 1.20 s |
+| GROUP BY 5000 groups | 2.60 s | 1.93 s |
+| Join 20k × 200k on index | 5.58 s | 4.15 s |
+| sqllogictest suite | 526 s / 632 s | 421 s / 542 s |
+
+**Checked (both compilers)**
+- sqllogictest: 0 errors.
+- fuzz.py seeds 67000–67400: 800 ok.
+- jnz: 60 seeds. sortz: 41. lazyz: 31.
+- cmpz, rngz, shadow, dtz, dfz, dfz2, fnz: 35/35 clean.
+- temptest, walt, k32, conc, rdr, walconc fresh, kill: clean.
+- ccz.py (new): 31 targeted cases. Self-joins, USING / NATURAL, correlated
+  subqueries reusing names, views, compounds, ambiguity, and triggers whose
+  NEW/OLD names match columns.
 
