@@ -1,5 +1,6 @@
 import sqlite3, subprocess, os, sys, shutil, time, threading, random, signal
-SFR = sys.argv[1]; mode = sys.argv[2]; D = "/dev/shm/walc"; shutil.rmtree(D, ignore_errors=True); os.makedirs(D)
+# walconc.py SFR run|kill|fresh  (fresh: run, with a cache-free reader)
+SFR = sys.argv[1]; mode = sys.argv[2]; D = "/dev/shm/walc%d" % os.getpid(); shutil.rmtree(D, ignore_errors=True); os.makedirs(D)
 db = D + "/c.db"
 c = sqlite3.connect(db, isolation_level=None, timeout=10); c.execute("pragma journal_mode=wal")
 c.execute("create table t(a integer primary key, who text, v int)"); c.execute("create index tv on t(v)")
@@ -21,8 +22,14 @@ def sq():
 def rd():
     k = sqlite3.connect(db, isolation_level=None, timeout=10); last = 0; bad = 0
     while pr.poll() is None:
+        if mode == "fresh":
+            # A new connection has no page cache, so every page comes through
+            # the snapshot it takes. A reused connection keeps its cache while
+            # the index header is unchanged and would hide a bad snapshot.
+            k.close(); k = sqlite3.connect(db, isolation_level=None, timeout=10); k.execute("begin")
         n = k.execute("select count(*) from t").fetchone()[0]
         ic = k.execute("pragma quick_check").fetchone()[0]
+        if mode == "fresh": k.execute("commit")
         if n < last or ic != "ok": bad += 1
         last = n
     errs["reader_bad"] = bad
@@ -37,3 +44,4 @@ k = sqlite3.connect(db)
 ours = k.execute("select count(*) from t where who='ours'").fetchone()[0]; theirs = k.execute("select count(*) from t where who='sqlite3'").fetchone()[0]
 ic = k.execute("pragma integrity_check").fetchone()[0]
 print([l for l in out.splitlines() if l.startswith("S 0")][:3]); print(mode, "ours", ours, "theirs", theirs, "acked-stmts", acked, "integrity", ic, "errs", errs)
+shutil.rmtree(D, ignore_errors=True)

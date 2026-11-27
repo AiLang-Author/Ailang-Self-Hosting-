@@ -962,16 +962,48 @@ in one process.
 - Full-scan aggregates are about 6–10× slower than sqlite. Index point
   lookups are about 6× slower.
 
-**Still open (concurrency), found this round, predates it**
-- WAL mode: while our engine commits, a concurrent sqlite3 reader can see a
-  snapshot whose table and index disagree. quick_check reports "wrong # of
-  entries in index tv". The final file always passes integrity_check.
-  - Seen under load in walconc.py run mode: about 1 in 30–120 runs, on the
-    committed build (5afd21b6) and on this one.
-  - Likely a publication-order problem in the WAL writer: a reader picks up
-    a snapshot before the commit is complete.
-
 **Still open (SQL)**
 - The `expr COLLATE name` operator is not parsed. It fails as a statement
   error, including in ORDER BY.
 - ALTER TABLE is not supported (statement error).
+
+## Round 10c (Claude, 2026-11-27): WAL reader snapshot fix
+
+**Bug.** In WAL mode, a sqlite3 reader running during our commits could
+sometimes get an inconsistent snapshot. quick_check reported "wrong # of
+entries in index tv". The final file always passed integrity_check. The bug
+was present in 5afd21b6 and earlier.
+
+**Cause: WAL restart order.** `SQLW.Commit` restarts a fully checkpointed WAL.
+It did these steps in this order:
+
+1. Reset nBackfill and the read marks, while holding READ1..4 exclusively.
+2. Release those locks.
+3. Publish the new header (mxFrame 0).
+
+A reader arriving between steps 2 and 3 saw the old header (mxFrame M) with
+nBackfill 0. It took a read mark at M and read frames 1..M from the WAL,
+which this commit then overwrote. sqlite3's walRestartHdr publishes the
+header first, then resets nBackfill and the marks, all before releasing the
+locks. Our order now matches it.
+
+**Second fix: `SQLW.Overlay`.** With READ0 held (snapshot fully
+checkpointed), Overlay no longer scans WAL frames. READ0 does not stop a
+restart, so those frames could belong to the next generation, and their
+content is already in the database file.
+
+**Why it was rare.** A reused sqlite3 connection keeps its page cache while
+the index header is unchanged. The bad snapshot only showed when a reader
+missed its cache on a page whose frame was being overwritten.
+`walconc.py SFR fresh` uses a cache-free reader. With a 5 ms gap injected at
+the old spot it fails on every run (2–6 bad snapshots). The fixed order with
+the same gaps gives 0. walconc also uses a per-process directory now, so
+runs no longer collide.
+
+**Checked**
+- walconc fresh: fixed build 35/35 clean.
+- walconc run: 140/140 with reader_bad 0 under load (100 default compiler,
+  40 no-linscan; was about 1 in 30–120). walconc kill: 20/20 integrity ok.
+- walt, walt2, k32, conc, rdr, lazyz: clean.
+- sqllogictest: 0 errors on both compilers.
+
