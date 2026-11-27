@@ -1,4 +1,5 @@
-// Library.SQLIndex.ailang — equality lookups for WHERE col = expr.
+// Library.SQLIndex.ailang — lookups for WHERE col = expr, col IN (...),
+// col < > <= >= expr and col BETWEEN a AND b.
 //
 // A lookup hash per (table, column) maps a value key to the rowids holding
 // it. It is built on first use and kept current as rows are inserted or
@@ -10,6 +11,15 @@
 // conversion a comparison can make. Keys follow the column's collation.
 // An INTEGER PRIMARY KEY column is a binary search on the sorted rowids.
 // Candidates come back in rowid order, the order a table scan gives.
+//
+// Ranges use a sorted copy of a column's non-NULL values (cells copied into
+// buffers the record owns, ordered by SQL.CmpColl under the column's
+// collation, so a range is a contiguous slice). Rows written since it was
+// built are kept as pending rowids and always returned; enough pending or
+// stale entries trigger a rebuild. Lookups are skipped when sqlite would
+// convert the column's own values (probe with numeric or TEXT affinity
+// against a column without that affinity), since sorted order would not
+// survive the conversion.
 // Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering. SCSL.
 
 LibraryImport.Arena
@@ -22,6 +32,8 @@ FixedPool.SQLIX {
     "kbuf": Initialize=0, CanChange=True
     "kcap": Initialize=0, CanChange=True
     "nkeys": Initialize=0, CanChange=True
+    "srt": Initialize=0, CanChange=True
+    "rs": Initialize=0, CanChange=True
 }
 
 // Drop every lookup hash (rollback, reload, schema change).
@@ -29,6 +41,22 @@ Function.SQL.IxReset {
     Body: {
         SQLIX.gen = Add(SQLIX.gen, 1)
         SQLIX.tabs = 0
+        IfCondition NotEqual(SQLIX.srt, 0) ThenBlock: {
+            ks = Hash.Keys(SQLIX.srt)
+            i = 0
+            WhileLoop LessThan(i, Array.Size(ks)) {
+                lst = Hash.Get(SQLIX.srt, Array.Get(ks, i))
+                j = 0
+                WhileLoop LessThan(j, Array.Size(lst)) {
+                    SQLIX.SFree(Array.Get(lst, j))
+                    j = Add(j, 1)
+                }
+                Array.Destroy(lst)
+                i = Add(i, 1)
+            }
+            Array.Destroy(ks)
+            SQLIX.srt = 0
+        }
     }
 }
 
@@ -192,9 +220,15 @@ Function.SQL.IxAdd {
     Input: rid: Integer
     Input: vals: Address
     Body: {
-        IfCondition EqualTo(SQLIX.tabs, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLIX.tabs, 0) ThenBlock: {
+            SQLIX.SAdd(tbl, rid)
+            ReturnValue(0)
+        }
         lst = Hash.Get(SQLIX.tabs, RDMEM_64(tbl))
-        IfCondition EqualTo(lst, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(lst, 0) ThenBlock: {
+            SQLIX.SAdd(tbl, rid)
+            ReturnValue(0)
+        }
         i = 0
         WhileLoop LessThan(i, Array.Size(lst)) {
             rec = Array.Get(lst, i)
@@ -205,6 +239,7 @@ Function.SQL.IxAdd {
             }
             i = Add(i, 1)
         }
+        SQLIX.SAdd(tbl, rid)
     }
 }
 
@@ -356,38 +391,9 @@ Function.SQL.IxCands {
         fr = SQL.Frame(SQL.TabNames(tbl), SQL.NullVals(SQL.ColCount(tbl)), nm, nm, tbl, -1)
         saved = SQLS.scope
         SQLS.scope = SQL.BindEmpty()
-        i = 0
-        WhileLoop LessThan(i, Array.Size(preds)) {
-            pr = Array.Get(preds, i)
-            IfCondition And(EqualTo(SQL.Kind(pr), SQLK.BIN), EqualTo(SQL.Flags(pr), SQLB.EQ)) ThenBlock: {
-                ia = SQL.OwnCol(SQL.A(pr), fr)
-                ib = SQL.OwnCol(SQL.B(pr), fr)
-                col = -1
-                other = 0
-                IfCondition And(GreaterEqual(ia, 0), LessThan(ib, 0)) ThenBlock: {
-                    col = ia
-                    other = SQL.B(pr)
-                }
-                IfCondition And(GreaterEqual(ib, 0), LessThan(ia, 0)) ThenBlock: {
-                    col = ib
-                    other = SQL.A(pr)
-                }
-                IfCondition GreaterEqual(col, 0) ThenBlock: {
-                    IfCondition EqualTo(SQL.Ready(other), 1) ThenBlock: {
-                        v = SQL.Eval(other)
-                        SQLS.scope = saved
-                        IfCondition NotEqual(SQLS.err, 0) ThenBlock: {
-                            SQLS.err = 0
-                            ReturnValue(0)
-                        }
-                        ReturnValue(SQL.IxProbe(tbl, col, v))
-                    }
-                }
-            }
-            i = Add(i, 1)
-        }
+        best = SQL.IxBest(tbl, fr, preds)
         SQLS.scope = saved
-        ReturnValue(0)
+        ReturnValue(best)
     }
 }
 
@@ -453,5 +459,483 @@ Function.SQL.IxNext {
             IfCondition LessThan(Array.Get(ids, m), c) ThenBlock: { a = Add(m, 1) } ElseBlock: { b = m }
         }
         ReturnValue(a)
+    }
+}
+
+// ---------------------------------------------------------------- ranges
+
+// Sorted record (72 bytes): 0 cells (24 each), 8 rowids, 16 count,
+// 24 column, 32 collation, 40 pending rowids (Array), 48 text bytes,
+// 56 text capacity.
+Function.SQLIX.SFree {
+    Input: r: Address
+    Body: {
+        n = RDMEM_64(r, 16)
+        IfCondition LessThan(n, 1) ThenBlock: { n = 1 }
+        Deallocate(RDMEM_64(r, 0), Multiply(n, 24))
+        Deallocate(RDMEM_64(r, 8), Multiply(n, 8))
+        Deallocate(RDMEM_64(r, 48), RDMEM_64(r, 56))
+        Array.Destroy(RDMEM_64(r, 40))
+        Deallocate(r, 72)
+    }
+}
+
+Function.SQLIX.SAdd {
+    Input: tbl: Address
+    Input: rid: Integer
+    Body: {
+        IfCondition EqualTo(SQLIX.srt, 0) ThenBlock: { ReturnValue(0) }
+        lst = Hash.Get(SQLIX.srt, RDMEM_64(tbl))
+        IfCondition EqualTo(lst, 0) ThenBlock: { ReturnValue(0) }
+        i = 0
+        WhileLoop LessThan(i, Array.Size(lst)) {
+            Array.Push(RDMEM_64(Array.Get(lst, i), 40), rid)
+            i = Add(i, 1)
+        }
+    }
+}
+
+Function.SQLIX.Cell {
+    Input: r: Address
+    Input: i: Integer
+    Output: Address
+    Body: { ReturnValue(Add(RDMEM_64(r, 0), Multiply(i, 24))) }
+}
+
+// Merge sort of the index buffer a[0..n) by the cells they name.
+Function.SQLIX.SortCells {
+    Input: a: Address
+    Input: n: Integer
+    Input: cells: Address
+    Input: coll: Integer
+    Body: {
+        IfCondition LessThan(n, 2) ThenBlock: { ReturnValue(0) }
+        tmp = Allocate(Multiply(n, 8))
+        width = 1
+        WhileLoop LessThan(width, n) {
+            i = 0
+            WhileLoop LessThan(i, n) {
+                mid = Add(i, width)
+                IfCondition GreaterThan(mid, n) ThenBlock: { mid = n }
+                hi = Add(mid, width)
+                IfCondition GreaterThan(hi, n) ThenBlock: { hi = n }
+                x = i
+                y = mid
+                o = i
+                WhileLoop LessThan(o, hi) {
+                    takey = 0
+                    IfCondition GreaterEqual(x, mid) ThenBlock: { takey = 1 }
+                    IfCondition And(EqualTo(takey, 0), LessThan(y, hi)) ThenBlock: {
+                        cy = Add(cells, Multiply(RDMEM_64(a, Multiply(y, 8)), 24))
+                        cx = Add(cells, Multiply(RDMEM_64(a, Multiply(x, 8)), 24))
+                        IfCondition LessThan(SQL.CmpColl(cy, cx, coll), 0) ThenBlock: { takey = 1 }
+                    }
+                    IfCondition EqualTo(takey, 1) ThenBlock: {
+                        WRMEM_64(tmp, Multiply(o, 8), RDMEM_64(a, Multiply(y, 8)))
+                        y = Add(y, 1)
+                    } ElseBlock: {
+                        WRMEM_64(tmp, Multiply(o, 8), RDMEM_64(a, Multiply(x, 8)))
+                        x = Add(x, 1)
+                    }
+                    o = Add(o, 1)
+                }
+                i = Add(i, Multiply(width, 2))
+            }
+            MemoryCopy(a, tmp, Multiply(n, 8))
+            width = Multiply(width, 2)
+        }
+        Deallocate(tmp, Multiply(n, 8))
+    }
+}
+
+// The sorted record of (tbl, column c), built or rebuilt as needed.
+Function.SQLIX.SGet {
+    Input: tbl: Address
+    Input: c: Integer
+    Output: Address
+    Body: {
+        IfCondition EqualTo(SQLIX.srt, 0) ThenBlock: { SQLIX.srt = Hash.New() }
+        nm = RDMEM_64(tbl)
+        lst = Hash.Get(SQLIX.srt, nm)
+        IfCondition EqualTo(lst, 0) ThenBlock: {
+            lst = Array.Create(2)
+            Hash.Set(SQLIX.srt, nm, lst)
+        }
+        nrows = SQL.NRows(tbl)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(lst)) {
+            r = Array.Get(lst, i)
+            IfCondition EqualTo(RDMEM_64(r, 24), c) ThenBlock: {
+                np = Array.Size(RDMEM_64(r, 40))
+                cnt = RDMEM_64(r, 16)
+                IfCondition And(LessEqual(np, Add(64, Divide(cnt, 16))), LessEqual(Add(cnt, np), Add(Multiply(nrows, 2), 256))) ThenBlock: { ReturnValue(r) }
+                SQLIX.SFree(r)
+                Array.Delete(lst, i)
+                BreakLoop
+            }
+            i = Add(i, 1)
+        }
+        coll = SQL.ColColl(SQL.ColAt(tbl, c))
+        m = 0
+        tb = 0
+        j = 0
+        WhileLoop LessThan(j, nrows) {
+            v = Array.Get(SQL.RowAt(tbl, j), c)
+            IfCondition EqualTo(SQL.IsNull(v), 0) ThenBlock: {
+                m = Add(m, 1)
+                t = SQL.VTag(v)
+                IfCondition Or(EqualTo(t, SQLV.TEXT), EqualTo(t, SQLV.BLOB)) ThenBlock: { tb = Add(tb, Add(SQL.VBits(v), 1)) }
+            }
+            j = Add(j, 1)
+        }
+        m1 = m
+        IfCondition LessThan(m1, 1) ThenBlock: { m1 = 1 }
+        IfCondition LessThan(tb, 1) ThenBlock: { tb = 1 }
+        cells0 = Allocate(Multiply(m1, 24))
+        rids0 = Allocate(Multiply(m1, 8))
+        perm = Allocate(Multiply(m1, 8))
+        text = Allocate(tb)
+        k = 0
+        tp = 0
+        j = 0
+        WhileLoop LessThan(j, nrows) {
+            v = Array.Get(SQL.RowAt(tbl, j), c)
+            IfCondition EqualTo(SQL.IsNull(v), 0) ThenBlock: {
+                cell = Add(cells0, Multiply(k, 24))
+                t = SQL.VTag(v)
+                WRMEM_64(cell, 0, t)
+                WRMEM_64(cell, 8, SQL.VBits(v))
+                WRMEM_64(cell, 16, 0)
+                IfCondition Or(EqualTo(t, SQLV.TEXT), EqualTo(t, SQLV.BLOB)) ThenBlock: {
+                    ln = SQL.VBits(v)
+                    IfCondition GreaterThan(ln, 0) ThenBlock: { MemoryCopy(Add(text, tp), SQL.VTxt(v), ln) }
+                    WRMEM_8(text, Add(tp, ln), 0)
+                    WRMEM_64(cell, 16, Add(text, tp))
+                    tp = Add(tp, Add(ln, 1))
+                }
+                WRMEM_64(rids0, Multiply(k, 8), SQL.RowidAt(tbl, j))
+                WRMEM_64(perm, Multiply(k, 8), k)
+                k = Add(k, 1)
+            }
+            j = Add(j, 1)
+        }
+        SQLIX.SortCells(perm, m, cells0, coll)
+        cells = Allocate(Multiply(m1, 24))
+        rids = Allocate(Multiply(m1, 8))
+        q = 0
+        WhileLoop LessThan(q, m) {
+            src = RDMEM_64(perm, Multiply(q, 8))
+            MemoryCopy(Add(cells, Multiply(q, 24)), Add(cells0, Multiply(src, 24)), 24)
+            WRMEM_64(rids, Multiply(q, 8), RDMEM_64(rids0, Multiply(src, 8)))
+            q = Add(q, 1)
+        }
+        Deallocate(cells0, Multiply(m1, 24))
+        Deallocate(rids0, Multiply(m1, 8))
+        Deallocate(perm, Multiply(m1, 8))
+        r2 = Allocate(72)
+        WRMEM_64(r2, 0, cells)
+        WRMEM_64(r2, 8, rids)
+        WRMEM_64(r2, 16, m)
+        WRMEM_64(r2, 24, c)
+        WRMEM_64(r2, 32, coll)
+        WRMEM_64(r2, 40, Array.Create(8))
+        WRMEM_64(r2, 48, text)
+        WRMEM_64(r2, 56, tb)
+        Array.Push(lst, r2)
+        ReturnValue(r2)
+    }
+}
+
+// First position whose cell compares >= probe (upper 0) or > probe (upper 1).
+Function.SQLIX.Bound {
+    Input: r: Address
+    Input: probe: Address
+    Input: upper: Integer
+    Output: Integer
+    Body: {
+        lo = 0
+        hi = RDMEM_64(r, 16)
+        coll = RDMEM_64(r, 32)
+        WhileLoop LessThan(lo, hi) {
+            mid = Divide(Add(lo, hi), 2)
+            cm = SQL.CmpColl(SQLIX.Cell(r, mid), probe, coll)
+            go = 0
+            IfCondition LessThan(cm, 0) ThenBlock: { go = 1 }
+            IfCondition And(EqualTo(upper, 1), EqualTo(cm, 0)) ThenBlock: { go = 1 }
+            IfCondition EqualTo(go, 1) ThenBlock: { lo = Add(mid, 1) } ElseBlock: { hi = mid }
+        }
+        ReturnValue(lo)
+    }
+}
+
+// The probe as sqlite compares it with column c: the column's affinity is
+// applied to it (AffOk has ruled out conversions of the column side).
+Function.SQLIX.Conv {
+    Input: tbl: Address
+    Input: c: Integer
+    Input: v: Address
+    Output: Address
+    Body: {
+        ca = SQL.ColAff(SQL.ColAt(tbl, c))
+        IfCondition EqualTo(SQL.TabIpk(tbl), c) ThenBlock: { ca = SQLA.INT }
+        IfCondition EqualTo(SQL.NumAff(ca), 1) ThenBlock: { ReturnValue(SQL.ApplyAff(v, SQLA.NUM)) }
+        IfCondition EqualTo(ca, SQLA.TEXT) ThenBlock: { ReturnValue(SQL.ApplyAff(v, SQLA.TEXT)) }
+        ReturnValue(v)
+    }
+}
+
+// INTEGER PRIMARY KEY: first position with rowid >= p (upper 0) or > p.
+Function.SQLIX.IpkBound {
+    Input: tbl: Address
+    Input: p: Address
+    Input: upper: Integer
+    Output: Integer
+    Body: {
+        ids = SQL.TabRowids(tbl)
+        lo = 0
+        hi = Array.Size(ids)
+        WhileLoop LessThan(lo, hi) {
+            mid = Divide(Add(lo, hi), 2)
+            cm = SQL.CmpColl(SQL.Int(Array.Get(ids, mid)), p, 0)
+            go = 0
+            IfCondition LessThan(cm, 0) ThenBlock: { go = 1 }
+            IfCondition And(EqualTo(upper, 1), EqualTo(cm, 0)) ThenBlock: { go = 1 }
+            IfCondition EqualTo(go, 1) ThenBlock: { lo = Add(mid, 1) } ElseBlock: { hi = mid }
+        }
+        ReturnValue(lo)
+    }
+}
+
+// Range state for one column during IxBest: [col, start, end] (positions in
+// the sorted copy, or in the rowids for the INTEGER PRIMARY KEY).
+Function.SQLIX.RState {
+    Input: rs: Address
+    Input: tbl: Address
+    Input: c: Integer
+    Output: Address
+    Body: {
+        i = 0
+        WhileLoop LessThan(i, Array.Size(rs)) {
+            st = Array.Get(rs, i)
+            IfCondition EqualTo(RDMEM_64(st, 0), c) ThenBlock: { ReturnValue(st) }
+            i = Add(i, 1)
+        }
+        st = SQL.Bump(24)
+        WRMEM_64(st, 0, c)
+        WRMEM_64(st, 8, 0)
+        IfCondition EqualTo(SQL.TabIpk(tbl), c) ThenBlock: { WRMEM_64(st, 16, Array.Size(SQL.TabRowids(tbl))) } ElseBlock: { WRMEM_64(st, 16, RDMEM_64(SQLIX.SGet(tbl, c), 16)) }
+        Array.Push(rs, st)
+        ReturnValue(st)
+    }
+}
+
+// Narrow column c's range by "col op v" (op LT/LE/GT/GE).
+Function.SQLIX.Narrow {
+    Input: rs: Address
+    Input: tbl: Address
+    Input: c: Integer
+    Input: op: Integer
+    Input: v: Address
+    Body: {
+        st = SQLIX.RState(rs, tbl, c)
+        pv = SQLIX.Conv(tbl, c, v)
+        IfCondition EqualTo(SQL.IsNull(pv), 1) ThenBlock: {
+            // comparisons with NULL are never true
+            WRMEM_64(st, 16, 0)
+            ReturnValue(0)
+        }
+        upper = 0
+        IfCondition Or(EqualTo(op, SQLB.GT), EqualTo(op, SQLB.LE)) ThenBlock: { upper = 1 }
+        IfCondition EqualTo(SQL.TabIpk(tbl), c) ThenBlock: { b = SQLIX.IpkBound(tbl, pv, upper) } ElseBlock: { b = SQLIX.Bound(SQLIX.SGet(tbl, c), pv, upper) }
+        IfCondition Or(EqualTo(op, SQLB.GT), EqualTo(op, SQLB.GE)) ThenBlock: {
+            IfCondition GreaterThan(b, RDMEM_64(st, 8)) ThenBlock: { WRMEM_64(st, 8, b) }
+        } ElseBlock: {
+            IfCondition LessThan(b, RDMEM_64(st, 16)) ThenBlock: { WRMEM_64(st, 16, b) }
+        }
+    }
+}
+
+// Sorted rowids of a range state, or 0 when it would exceed limit.
+Function.SQLIX.RIds {
+    Input: tbl: Address
+    Input: st: Address
+    Input: limit: Integer
+    Output: Address
+    Body: {
+        c = RDMEM_64(st, 0)
+        s = RDMEM_64(st, 8)
+        e = RDMEM_64(st, 16)
+        w = 0
+        IfCondition GreaterThan(e, s) ThenBlock: { w = Subtract(e, s) }
+        out = Array.Create(Add(w, 4))
+        IfCondition EqualTo(SQL.TabIpk(tbl), c) ThenBlock: {
+            IfCondition GreaterThan(w, limit) ThenBlock: { ReturnValue(0) }
+            SQLIX.AppendRange(out, SQL.TabRowids(tbl), s, e)
+            ReturnValue(out)
+        }
+        r = SQLIX.SGet(tbl, c)
+        pend = RDMEM_64(r, 40)
+        IfCondition GreaterThan(Add(w, Array.Size(pend)), limit) ThenBlock: { ReturnValue(0) }
+        q = s
+        WhileLoop LessThan(q, e) {
+            Array.Push(out, RDMEM_64(RDMEM_64(r, 8), Multiply(q, 8)))
+            q = Add(q, 1)
+        }
+        SQLIX.AddList(out, pend)
+        ReturnValue(SQLIX.SortIds(out))
+    }
+}
+
+// 1 when comparing column c of tbl with expression e leaves the column's
+// values unconverted (so lookup order and hash keys still hold).
+Function.SQLIX.AffOk {
+    Input: tbl: Address
+    Input: c: Integer
+    Input: e: Address
+    Output: Integer
+    Body: {
+        ca = SQL.ColAff(SQL.ColAt(tbl, c))
+        IfCondition EqualTo(SQL.NumAff(ca), 1) ThenBlock: { ReturnValue(1) }
+        k = SQL.Kind(e)
+        // a scalar subquery carries its column's affinity
+        IfCondition Or(EqualTo(k, SQLK.SELECT), EqualTo(k, SQLK.EXISTS)) ThenBlock: { ReturnValue(0) }
+        pa = SQL.AffOf(e)
+        IfCondition Or(EqualTo(pa, SQLA.NONE), EqualTo(pa, SQLA.BLOB)) ThenBlock: { ReturnValue(1) }
+        IfCondition And(EqualTo(pa, SQLA.TEXT), EqualTo(ca, SQLA.TEXT)) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// Evaluate a constant probe; 0 (with the error cleared) when it fails.
+Function.SQLIX.EvalProbe {
+    Input: e: Address
+    Output: Address
+    Body: {
+        v = SQL.Eval(e)
+        IfCondition NotEqual(SQLS.err, 0) ThenBlock: {
+            SQLS.err = 0
+            ReturnValue(0)
+        }
+        ReturnValue(v)
+    }
+}
+
+// Candidate rowids for one predicate on tbl (frame fr), or 0.
+Function.SQL.IxPred {
+    Input: tbl: Address
+    Input: fr: Address
+    Input: pr: Address
+    Output: Address
+    Body: {
+        k = SQL.Kind(pr)
+        IfCondition EqualTo(k, SQLK.BIN) ThenBlock: {
+            op = SQL.Flags(pr)
+            IfCondition Or(Or(EqualTo(op, SQLB.EQ), EqualTo(op, SQLB.LT)), Or(Or(EqualTo(op, SQLB.GT), EqualTo(op, SQLB.LE)), EqualTo(op, SQLB.GE))) ThenBlock: {
+                ia = SQL.OwnCol(SQL.A(pr), fr)
+                ib = SQL.OwnCol(SQL.B(pr), fr)
+                col = -1
+                other = 0
+                IfCondition And(GreaterEqual(ia, 0), LessThan(ib, 0)) ThenBlock: {
+                    col = ia
+                    other = SQL.B(pr)
+                }
+                IfCondition And(GreaterEqual(ib, 0), LessThan(ia, 0)) ThenBlock: {
+                    col = ib
+                    other = SQL.A(pr)
+                    // a < col is col > a
+                    IfCondition EqualTo(op, SQLB.LT) ThenBlock: { op = SQLB.GT } ElseBlock: {
+                        IfCondition EqualTo(op, SQLB.GT) ThenBlock: { op = SQLB.LT } ElseBlock: {
+                            IfCondition EqualTo(op, SQLB.LE) ThenBlock: { op = SQLB.GE } ElseBlock: {
+                                IfCondition EqualTo(op, SQLB.GE) ThenBlock: { op = SQLB.LE }
+                            }
+                        }
+                    }
+                }
+                IfCondition LessThan(col, 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(SQL.Ready(other), 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(SQLIX.AffOk(tbl, col, other), 0) ThenBlock: { ReturnValue(0) }
+                v = SQLIX.EvalProbe(other)
+                IfCondition EqualTo(v, 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(op, SQLB.EQ) ThenBlock: { ReturnValue(SQL.IxProbe(tbl, col, v)) }
+                SQLIX.Narrow(SQLIX.rs, tbl, col, op, v)
+                ReturnValue(0)
+            }
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(k, SQLK.IN) ThenBlock: {
+            IfCondition NotEqual(SQL.Flags(pr), 0) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(SQL.C(pr), 1) ThenBlock: { ReturnValue(0) }
+            col2 = SQL.OwnCol(SQL.A(pr), fr)
+            IfCondition LessThan(col2, 0) ThenBlock: { ReturnValue(0) }
+            out = Array.Create(8)
+            p = SQL.B(pr)
+            WhileLoop NotEqual(p, 0) {
+                e = SQL.A(p)
+                IfCondition EqualTo(SQL.Ready(e), 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(SQLIX.AffOk(tbl, col2, e), 0) ThenBlock: { ReturnValue(0) }
+                v2 = SQLIX.EvalProbe(e)
+                IfCondition EqualTo(v2, 0) ThenBlock: { ReturnValue(0) }
+                SQLIX.AddList(out, SQL.IxProbe(tbl, col2, v2))
+                p = SQL.B(p)
+            }
+            ReturnValue(SQLIX.SortIds(out))
+        }
+        IfCondition EqualTo(k, SQLK.BETWEEN) ThenBlock: {
+            IfCondition NotEqual(SQL.Flags(pr), 0) ThenBlock: { ReturnValue(0) }
+            col3 = SQL.OwnCol(SQL.A(pr), fr)
+            IfCondition LessThan(col3, 0) ThenBlock: { ReturnValue(0) }
+            lo = SQL.B(pr)
+            hi = SQL.C(pr)
+            IfCondition Or(EqualTo(SQL.Ready(lo), 0), EqualTo(SQL.Ready(hi), 0)) ThenBlock: { ReturnValue(0) }
+            IfCondition Or(EqualTo(SQLIX.AffOk(tbl, col3, lo), 0), EqualTo(SQLIX.AffOk(tbl, col3, hi), 0)) ThenBlock: { ReturnValue(0) }
+            vl = SQLIX.EvalProbe(lo)
+            IfCondition EqualTo(vl, 0) ThenBlock: { ReturnValue(0) }
+            vh = SQLIX.EvalProbe(hi)
+            IfCondition EqualTo(vh, 0) ThenBlock: { ReturnValue(0) }
+            SQLIX.Narrow(SQLIX.rs, tbl, col3, SQLB.GE, vl)
+            SQLIX.Narrow(SQLIX.rs, tbl, col3, SQLB.LE, vh)
+            ReturnValue(0)
+        }
+        ReturnValue(0)
+    }
+}
+
+// The smallest candidate list the predicates give, or 0 to scan: equality
+// and IN lists directly, comparisons and BETWEENs as one range per column
+// (they are ANDed, so their bounds intersect). A list past 3/4 of the table
+// is not worth it.
+Function.SQL.IxBest {
+    Input: tbl: Address
+    Input: fr: Address
+    Input: preds: Address
+    Output: Address
+    Body: {
+        best = 0
+        limit = Divide(Multiply(SQL.NRows(tbl), 3), 4)
+        savedrs = SQLIX.rs
+        SQLIX.rs = Array.Create(2)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(preds)) {
+            ids = SQL.IxPred(tbl, fr, Array.Get(preds, i))
+            IfCondition NotEqual(ids, 0) ThenBlock: {
+                IfCondition LessEqual(Array.Size(ids), limit) ThenBlock: {
+                    best = ids
+                    limit = Array.Size(ids)
+                }
+            }
+            i = Add(i, 1)
+        }
+        j = 0
+        WhileLoop LessThan(j, Array.Size(SQLIX.rs)) {
+            r = SQLIX.RIds(tbl, Array.Get(SQLIX.rs, j), limit)
+            IfCondition NotEqual(r, 0) ThenBlock: {
+                best = r
+                limit = Array.Size(r)
+            }
+            j = Add(j, 1)
+        }
+        Array.Destroy(SQLIX.rs)
+        SQLIX.rs = savedrs
+        ReturnValue(best)
     }
 }

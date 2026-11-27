@@ -1,0 +1,1862 @@
+// Library.SQLDate.ailang — SQLite's date and time functions.
+//
+// A port of sqlite3 3.46 date.c: date(), time(), datetime(), julianday(),
+// unixepoch(), strftime(), timediff() and current_date/time/timestamp, with
+// every modifier 3.46 accepts. The arithmetic follows the C code operation
+// for operation (doubles where date.c uses doubles, truncating integer
+// division) so results match sqlite3 bit for bit.
+//
+// localtime/utc need what glibc's localtime_r provides: the zone comes from
+// $TZ or /etc/localtime (a TZif file, with its POSIX-rule footer for times
+// past the last transition) and is loaded once per process.
+//
+// A DateTime is a 136-byte block of 8-byte fields:
+//   0 iJD (julian day * 86400000)   8 Y   16 M   24 D   32 h   40 m
+//   48 tz (minutes)   56 s (double bits)   64 validJD   72 validYMD
+//   80 validHMS   88 nFloor   96 rawS   104 isError   112 useSubsec
+//   120 isUtc   128 isLocal
+// Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering. SCSL.
+
+FixedPool.SQLDT {
+    "now": Initialize=0, CanChange=True
+    "tzst": Initialize=0, CanChange=True
+    "ntr": Initialize=0, CanChange=True
+    "trt": Initialize=0, CanChange=True
+    "tri": Initialize=0, CanChange=True
+    "ntyp": Initialize=0, CanChange=True
+    "toff": Initialize=0, CanChange=True
+    "tdst": Initialize=0, CanChange=True
+    "rule": Initialize=0, CanChange=True
+    "stdoff": Initialize=0, CanChange=True
+    "dstoff": Initialize=0, CanChange=True
+    "hasdst": Initialize=0, CanChange=True
+    "r0": Initialize=0, CanChange=True
+    "r1": Initialize=0, CanChange=True
+    "pp": Initialize=0, CanChange=True
+}
+
+// ---------------------------------------------------------------- basics
+
+Function.SQLDT.New {
+    Output: Address
+    Body: { ReturnValue(SQL.Bump(136)) }
+}
+
+Function.SQLDT.Copy {
+    Input: p: Address
+    Output: Address
+    Body: {
+        q = SQL.Bump(136)
+        IfCondition NotEqual(q, 0) ThenBlock: { MemoryCopy(q, p, 136) }
+        ReturnValue(q)
+    }
+}
+
+// datetimeError: zero everything, set isError.
+Function.SQLDT.Err {
+    Input: p: Address
+    Body: {
+        MemorySet(p, 0, 136)
+        WRMEM_64(p, 104, 1)
+    }
+}
+
+Function.SQLDT.Clear {
+    Input: p: Address
+    Body: {
+        WRMEM_64(p, 72, 0)
+        WRMEM_64(p, 80, 0)
+        WRMEM_64(p, 48, 0)
+    }
+}
+
+Function.SQLDT.IsDig {
+    Input: c: Integer
+    Output: Integer
+    Body: {
+        IfCondition And(GreaterEqual(c, 48), LessEqual(c, 57)) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLDT.Lc {
+    Input: c: Integer
+    Output: Integer
+    Body: {
+        IfCondition And(GreaterEqual(c, 65), LessEqual(c, 90)) ThenBlock: { ReturnValue(Add(c, 32)) }
+        ReturnValue(c)
+    }
+}
+
+// sqlite3_strnicmp(z, lit, n)==0 over ASCII; n -1 compares whole strings.
+Function.SQLDT.IEq {
+    Input: z: Address
+    Input: lit: Address
+    Input: n: Integer
+    Output: Integer
+    Body: {
+        i = 0
+        WhileLoop 1 {
+            IfCondition And(GreaterEqual(n, 0), GreaterEqual(i, n)) ThenBlock: { ReturnValue(1) }
+            a = SQLDT.Lc(BitwiseAnd(RDMEM_8(z, i), 255))
+            b = SQLDT.Lc(BitwiseAnd(RDMEM_8(lit, i), 255))
+            IfCondition NotEqual(a, b) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(a, 0) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// One getDigits field: nd digits at z[i] in [mn, mx]; -1 when not.
+Function.SQLDT.Dig {
+    Input: z: Address
+    Input: i: Integer
+    Input: nd: Integer
+    Input: mn: Integer
+    Input: mx: Integer
+    Output: Integer
+    Body: {
+        v = 0
+        k = 0
+        WhileLoop LessThan(k, nd) {
+            c = BitwiseAnd(RDMEM_8(z, Add(i, k)), 255)
+            IfCondition EqualTo(SQLDT.IsDig(c), 0) ThenBlock: { ReturnValue(-1) }
+            v = Add(Multiply(v, 10), Subtract(c, 48))
+            k = Add(k, 1)
+        }
+        IfCondition Or(LessThan(v, mn), GreaterThan(v, mx)) ThenBlock: { ReturnValue(-1) }
+        ReturnValue(v)
+    }
+}
+
+Function.SQLDT.At {
+    Input: z: Address
+    Input: i: Integer
+    Output: Integer
+    Body: { ReturnValue(BitwiseAnd(RDMEM_8(z, i), 255)) }
+}
+
+// sqlite3AtoF(z, &r, strlen(z)) > 0: the whole string is a number.
+Function.SQLDT.IsNum {
+    Input: z: Address
+    Output: Integer
+    Body: {
+        IfCondition GreaterThan(SQLFN.Classify(z, StringLength(z)), 0) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// ---------------------------------------------------------------- parsing
+
+// parseTimezone at z[i]: 0 ok.
+Function.SQLDT.ParseTz {
+    Input: z: Address
+    Input: i: Integer
+    Input: p: Address
+    Output: Integer
+    Body: {
+        WhileLoop EqualTo(SQLX.IsSpace(SQLDT.At(z, i)), 1) { i = Add(i, 1) }
+        WRMEM_64(p, 48, 0)
+        c = SQLDT.At(z, i)
+        sgn = 0
+        zulu = 0
+        IfCondition EqualTo(c, 45) ThenBlock: { sgn = -1 }
+        IfCondition EqualTo(c, 43) ThenBlock: { sgn = 1 }
+        IfCondition Or(EqualTo(c, 90), EqualTo(c, 122)) ThenBlock: {
+            i = Add(i, 1)
+            WRMEM_64(p, 128, 0)
+            WRMEM_64(p, 120, 1)
+            zulu = 1
+        }
+        IfCondition And(EqualTo(sgn, 0), EqualTo(zulu, 0)) ThenBlock: {
+            IfCondition NotEqual(c, 0) ThenBlock: { ReturnValue(1) }
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(zulu, 0) ThenBlock: {
+            i = Add(i, 1)
+            hr = SQLDT.Dig(z, i, 2, 0, 14)
+            IfCondition Or(LessThan(hr, 0), NotEqual(SQLDT.At(z, Add(i, 2)), 58)) ThenBlock: { ReturnValue(1) }
+            mn = SQLDT.Dig(z, Add(i, 3), 2, 0, 59)
+            IfCondition LessThan(mn, 0) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 5)
+            WRMEM_64(p, 48, Multiply(sgn, Add(mn, Multiply(hr, 60))))
+        }
+        WhileLoop EqualTo(SQLX.IsSpace(SQLDT.At(z, i)), 1) { i = Add(i, 1) }
+        IfCondition NotEqual(SQLDT.At(z, i), 0) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// parseHhMmSs at z[i]: HH:MM[:SS[.FFF]] then a timezone. 0 ok.
+Function.SQLDT.ParseHms {
+    Input: z: Address
+    Input: i: Integer
+    Input: p: Address
+    Output: Integer
+    Body: {
+        h = SQLDT.Dig(z, i, 2, 0, 24)
+        IfCondition Or(LessThan(h, 0), NotEqual(SQLDT.At(z, Add(i, 2)), 58)) ThenBlock: { ReturnValue(1) }
+        m = SQLDT.Dig(z, Add(i, 3), 2, 0, 59)
+        IfCondition LessThan(m, 0) ThenBlock: { ReturnValue(1) }
+        i = Add(i, 5)
+        s = 0
+        ms = 0
+        IfCondition EqualTo(SQLDT.At(z, i), 58) ThenBlock: {
+            i = Add(i, 1)
+            s = SQLDT.Dig(z, i, 2, 0, 59)
+            IfCondition LessThan(s, 0) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 2)
+            IfCondition And(EqualTo(SQLDT.At(z, i), 46), EqualTo(SQLDT.IsDig(SQLDT.At(z, Add(i, 1))), 1)) ThenBlock: {
+                scale = 4607182418800017408
+                ten = 4621819117588971520
+                i = Add(i, 1)
+                WhileLoop EqualTo(SQLDT.IsDig(SQLDT.At(z, i)), 1) {
+                    // ms*10.0 + *zDate - '0', evaluated left to right in doubles
+                    t = Float_Add(Float_Mul(ms, ten), Float_FromInt(SQLDT.At(z, i)))
+                    ms = Float_Sub(t, Float_FromInt(48))
+                    scale = Float_Mul(scale, ten)
+                    i = Add(i, 1)
+                }
+                ms = Float_Div(ms, scale)
+            }
+        }
+        WRMEM_64(p, 64, 0)
+        WRMEM_64(p, 96, 0)
+        WRMEM_64(p, 80, 1)
+        WRMEM_64(p, 32, h)
+        WRMEM_64(p, 40, m)
+        WRMEM_64(p, 56, Float_Add(Float_FromInt(s), ms))
+        ReturnValue(SQLDT.ParseTz(z, i, p))
+    }
+}
+
+// computeJD.
+Function.SQLDT.JD {
+    Input: p: Address
+    Body: {
+        IfCondition NotEqual(RDMEM_64(p, 64), 0) ThenBlock: { ReturnValue(0) }
+        Y = 2000
+        M = 1
+        D = 1
+        IfCondition NotEqual(RDMEM_64(p, 72), 0) ThenBlock: {
+            Y = RDMEM_64(p, 8)
+            M = RDMEM_64(p, 16)
+            D = RDMEM_64(p, 24)
+        }
+        IfCondition Or(Or(LessThan(Y, -4713), GreaterThan(Y, 9999)), NotEqual(RDMEM_64(p, 96), 0)) ThenBlock: {
+            SQLDT.Err(p)
+            ReturnValue(0)
+        }
+        IfCondition LessEqual(M, 2) ThenBlock: {
+            Y = Subtract(Y, 1)
+            M = Add(M, 12)
+        }
+        // 3.46's form (later releases rebased A on Y+4800, which moves
+        // some negative years by a day)
+        A = Divide(Y, 100)
+        B = Add(Subtract(2, A), Divide(A, 4))
+        X1 = Divide(Multiply(36525, Add(Y, 4716)), 100)
+        X2 = Divide(Multiply(306001, Add(M, 1)), 10000)
+        // (X1 + X2 + D + B - 1524.5) * 86400000, exact in doubles
+        jd = Subtract(Multiply(Subtract(Add(Add(Add(X1, X2), D), B), 1524), 86400000), 43200000)
+        WRMEM_64(p, 0, jd)
+        WRMEM_64(p, 64, 1)
+        IfCondition NotEqual(RDMEM_64(p, 80), 0) ThenBlock: {
+            ms = Float_ToInt(Float_Add(Float_Mul(RDMEM_64(p, 56), 4652007308841189376), 4602678819172646912))
+            jd = Add(jd, Add(Add(Multiply(RDMEM_64(p, 32), 3600000), Multiply(RDMEM_64(p, 40), 60000)), ms))
+            tz = RDMEM_64(p, 48)
+            IfCondition NotEqual(tz, 0) ThenBlock: {
+                jd = Subtract(jd, Multiply(tz, 60000))
+                WRMEM_64(p, 72, 0)
+                WRMEM_64(p, 80, 0)
+                WRMEM_64(p, 48, 0)
+                WRMEM_64(p, 120, 1)
+                WRMEM_64(p, 128, 0)
+            }
+            WRMEM_64(p, 0, jd)
+        }
+    }
+}
+
+// computeFloor: days of day-of-month overflow.
+Function.SQLDT.Floor {
+    Input: p: Address
+    Body: {
+        D = RDMEM_64(p, 24)
+        M = RDMEM_64(p, 16)
+        Y = RDMEM_64(p, 8)
+        nf = 0
+        IfCondition GreaterThan(D, 28) ThenBlock: {
+            IfCondition EqualTo(BitwiseAnd(LeftShift(1, BitwiseAnd(M, 63)), 5546), 0) ThenBlock: {
+                IfCondition NotEqual(M, 2) ThenBlock: {
+                    IfCondition EqualTo(D, 31) ThenBlock: { nf = 1 }
+                } ElseBlock: {
+                    leap = 1
+                    IfCondition NotEqual(Modulo(Y, 4), 0) ThenBlock: { leap = 0 }
+                    IfCondition And(EqualTo(Modulo(Y, 100), 0), NotEqual(Modulo(Y, 400), 0)) ThenBlock: { leap = 0 }
+                    IfCondition EqualTo(leap, 1) ThenBlock: { nf = Subtract(D, 29) } ElseBlock: { nf = Subtract(D, 28) }
+                }
+            }
+        }
+        WRMEM_64(p, 88, nf)
+    }
+}
+
+// parseYyyyMmDd: 0 ok.
+Function.SQLDT.ParseYmd {
+    Input: z: Address
+    Input: p: Address
+    Output: Integer
+    Body: {
+        i = 0
+        neg = 0
+        IfCondition EqualTo(SQLDT.At(z, 0), 45) ThenBlock: {
+            i = 1
+            neg = 1
+        }
+        Y = SQLDT.Dig(z, i, 4, 0, 14712)
+        IfCondition Or(LessThan(Y, 0), NotEqual(SQLDT.At(z, Add(i, 4)), 45)) ThenBlock: { ReturnValue(1) }
+        M = SQLDT.Dig(z, Add(i, 5), 2, 1, 12)
+        IfCondition Or(LessThan(M, 0), NotEqual(SQLDT.At(z, Add(i, 7)), 45)) ThenBlock: { ReturnValue(1) }
+        D = SQLDT.Dig(z, Add(i, 8), 2, 1, 31)
+        IfCondition LessThan(D, 0) ThenBlock: { ReturnValue(1) }
+        i = Add(i, 10)
+        WhileLoop Or(EqualTo(SQLX.IsSpace(SQLDT.At(z, i)), 1), EqualTo(SQLDT.At(z, i), 84)) { i = Add(i, 1) }
+        IfCondition NotEqual(SQLDT.ParseHms(z, i, p), 0) ThenBlock: {
+            IfCondition NotEqual(SQLDT.At(z, i), 0) ThenBlock: { ReturnValue(1) }
+            WRMEM_64(p, 80, 0)
+        }
+        WRMEM_64(p, 64, 0)
+        WRMEM_64(p, 72, 1)
+        IfCondition EqualTo(neg, 1) ThenBlock: { Y = Subtract(0, Y) }
+        WRMEM_64(p, 8, Y)
+        WRMEM_64(p, 16, M)
+        WRMEM_64(p, 24, D)
+        SQLDT.Floor(p)
+        IfCondition NotEqual(RDMEM_64(p, 48), 0) ThenBlock: { SQLDT.JD(p) }
+        ReturnValue(0)
+    }
+}
+
+// sqlite3StmtCurrentTime: one reading per statement.
+Function.SQLDT.Now {
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLDT.now, 0) ThenBlock: {
+            b = SQL.Bump(16)
+            IfCondition EqualTo(b, 0) ThenBlock: { ReturnValue(0) }
+            SystemCall(228, 0, b, 0)
+            SQLDT.now = Add(Add(210866760000000, Multiply(RDMEM_64(b, 0), 1000)), Divide(RDMEM_64(b, 8), 1000000))
+        }
+        ReturnValue(SQLDT.now)
+    }
+}
+
+// setDateTimeToCurrent: 0 ok.
+Function.SQLDT.SetNow {
+    Input: p: Address
+    Output: Integer
+    Body: {
+        t = SQLDT.Now()
+        IfCondition LessEqual(t, 0) ThenBlock: { ReturnValue(1) }
+        WRMEM_64(p, 0, t)
+        WRMEM_64(p, 64, 1)
+        WRMEM_64(p, 120, 1)
+        WRMEM_64(p, 128, 0)
+        SQLDT.Clear(p)
+        ReturnValue(0)
+    }
+}
+
+// setRawDateNumber.
+Function.SQLDT.SetRaw {
+    Input: p: Address
+    Input: r: Integer
+    Body: {
+        WRMEM_64(p, 56, r)
+        WRMEM_64(p, 96, 1)
+        IfCondition And(EqualTo(Float_Ge(r, 0), 1), EqualTo(Float_Lt(r, 4707527746023063552), 1)) ThenBlock: {
+            WRMEM_64(p, 0, Float_ToInt(Float_Add(Float_Mul(r, 4725570615333879808), 4602678819172646912)))
+            WRMEM_64(p, 64, 1)
+        }
+    }
+}
+
+// parseDateOrTime: 0 ok.
+Function.SQLDT.ParseDT {
+    Input: z: Address
+    Input: p: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLDT.ParseYmd(z, p), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLDT.ParseHms(z, 0, p), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(SQLDT.IEq(z, "now", -1), 1) ThenBlock: { ReturnValue(SQLDT.SetNow(p)) }
+        IfCondition EqualTo(SQLDT.IsNum(z), 1) ThenBlock: {
+            SQLDT.SetRaw(p, SQL.ParseReal(z))
+            ReturnValue(0)
+        }
+        IfCondition Or(EqualTo(SQLDT.IEq(z, "subsec", -1), 1), EqualTo(SQLDT.IEq(z, "subsecond", -1), 1)) ThenBlock: {
+            WRMEM_64(p, 112, 1)
+            ReturnValue(SQLDT.SetNow(p))
+        }
+        ReturnValue(1)
+    }
+}
+
+Function.SQLDT.ValidJD {
+    Input: j: Integer
+    Output: Integer
+    Body: {
+        IfCondition And(GreaterEqual(j, 0), LessEqual(j, 464269060799999)) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// computeYMD (Meeus), in date.c's mix of doubles and ints.
+Function.SQLDT.YMD {
+    Input: p: Address
+    Body: {
+        IfCondition NotEqual(RDMEM_64(p, 72), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(RDMEM_64(p, 64), 0) ThenBlock: {
+            WRMEM_64(p, 8, 2000)
+            WRMEM_64(p, 16, 1)
+            WRMEM_64(p, 24, 1)
+        } ElseBlock: {
+            j = RDMEM_64(p, 0)
+            IfCondition EqualTo(SQLDT.ValidJD(j), 0) ThenBlock: {
+                SQLDT.Err(p)
+                ReturnValue(0)
+            }
+            Z = Divide(Add(j, 43200000), 86400000)
+            // 3.46: A = (int)((Z - 1867216.25)/36524.25); A = Z + 1 + A - (A/4)
+            A0 = Float_ToInt(Float_Div(Float_Sub(Float_FromInt(Z), 4700770444448366592), 4675252668279554048))
+            A = Subtract(Add(Add(Z, 1), A0), Divide(A0, 4))
+            B = Add(A, 1524)
+            C = Float_ToInt(Float_Div(Float_Sub(Float_FromInt(B), 4638292440600962662), 4645133162144333824))
+            D = Divide(Multiply(36525, BitwiseAnd(C, 32767)), 100)
+            E = Float_ToInt(Float_Div(Float_FromInt(Subtract(B, D)), 4629306380116972641))
+            X1 = Float_ToInt(Float_Mul(4629306380116972641, Float_FromInt(E)))
+            WRMEM_64(p, 24, Subtract(Subtract(B, D), X1))
+            M = Subtract(E, 13)
+            IfCondition LessThan(E, 14) ThenBlock: { M = Subtract(E, 1) }
+            WRMEM_64(p, 16, M)
+            IfCondition GreaterThan(M, 2) ThenBlock: { WRMEM_64(p, 8, Subtract(C, 4716)) } ElseBlock: { WRMEM_64(p, 8, Subtract(C, 4715)) }
+        }
+        WRMEM_64(p, 72, 1)
+    }
+}
+
+// computeHMS.
+Function.SQLDT.HMS {
+    Input: p: Address
+    Body: {
+        IfCondition NotEqual(RDMEM_64(p, 80), 0) ThenBlock: { ReturnValue(0) }
+        SQLDT.JD(p)
+        dms = Modulo(Add(RDMEM_64(p, 0), 43200000), 86400000)
+        WRMEM_64(p, 56, Float_Div(Float_FromInt(Modulo(dms, 60000)), 4652007308841189376))
+        dmin = Divide(dms, 60000)
+        WRMEM_64(p, 40, Modulo(dmin, 60))
+        WRMEM_64(p, 32, Divide(dmin, 60))
+        WRMEM_64(p, 96, 0)
+        WRMEM_64(p, 80, 1)
+    }
+}
+
+Function.SQLDT.YMDHMS {
+    Input: p: Address
+    Body: {
+        SQLDT.YMD(p)
+        SQLDT.HMS(p)
+    }
+}
+
+// ---------------------------------------------------------------- zone
+
+// Days since 1970-01-01 of a proleptic Gregorian date.
+Function.SQLDT.DaysFrom {
+    Input: y: Integer
+    Input: m: Integer
+    Input: d: Integer
+    Output: Integer
+    Body: {
+        IfCondition LessEqual(m, 2) ThenBlock: { y = Subtract(y, 1) }
+        era = Divide(y, 400)
+        IfCondition LessThan(y, 0) ThenBlock: { era = Divide(Subtract(y, 399), 400) }
+        yoe = Subtract(y, Multiply(era, 400))
+        mp = Add(m, 9)
+        IfCondition GreaterThan(m, 2) ThenBlock: { mp = Subtract(m, 3) }
+        doy = Add(Divide(Add(Multiply(153, mp), 2), 5), Subtract(d, 1))
+        doe = Add(Add(Multiply(yoe, 365), Subtract(Divide(yoe, 4), Divide(yoe, 100))), doy)
+        ReturnValue(Subtract(Add(Multiply(era, 146097), doe), 719468))
+    }
+}
+
+// Civil date of a day count since 1970: Y in SQLDT.pp[0], M [8], D [16].
+Function.SQLDT.Civil {
+    Input: z: Integer
+    Body: {
+        z = Add(z, 719468)
+        era = Divide(z, 146097)
+        IfCondition LessThan(z, 0) ThenBlock: { era = Divide(Subtract(z, 146096), 146097) }
+        doe = Subtract(z, Multiply(era, 146097))
+        yoe = Divide(Subtract(Subtract(Add(doe, Divide(doe, 36524)), Divide(doe, 1460)), Divide(doe, 146096)), 365)
+        y = Add(yoe, Multiply(era, 400))
+        doy = Subtract(doe, Subtract(Add(Multiply(365, yoe), Divide(yoe, 4)), Divide(yoe, 100)))
+        mp = Divide(Add(Multiply(5, doy), 2), 153)
+        d = Add(Subtract(doy, Divide(Add(Multiply(153, mp), 2), 5)), 1)
+        m = Subtract(mp, 9)
+        IfCondition LessThan(mp, 10) ThenBlock: { m = Add(mp, 3) }
+        IfCondition LessEqual(m, 2) ThenBlock: { y = Add(y, 1) }
+        WRMEM_64(SQLDT.pp, 0, y)
+        WRMEM_64(SQLDT.pp, 8, m)
+        WRMEM_64(SQLDT.pp, 16, d)
+    }
+}
+
+Function.SQLDT.FloorDiv {
+    Input: a: Integer
+    Input: b: Integer
+    Output: Integer
+    Body: {
+        q = Divide(a, b)
+        IfCondition And(NotEqual(Multiply(q, b), a), LessThan(a, 0)) ThenBlock: { q = Subtract(q, 1) }
+        ReturnValue(q)
+    }
+}
+
+Function.SQLDT.Be32 {
+    Input: b: Address
+    Input: o: Integer
+    Output: Integer
+    Body: {
+        v = 0
+        k = 0
+        WhileLoop LessThan(k, 4) {
+            v = BitwiseOr(LeftShift(v, 8), BitwiseAnd(RDMEM_8(b, Add(o, k)), 255))
+            k = Add(k, 1)
+        }
+        ReturnValue(v)
+    }
+}
+
+Function.SQLDT.Be64 {
+    Input: b: Address
+    Input: o: Integer
+    Output: Integer
+    Body: { ReturnValue(BitwiseOr(LeftShift(SQLDT.Be32(b, o), 32), SQLDT.Be32(b, Add(o, 4)))) }
+}
+
+// Signed 32-bit big-endian.
+Function.SQLDT.Bes32 {
+    Input: b: Address
+    Input: o: Integer
+    Output: Integer
+    Body: {
+        v = SQLDT.Be32(b, o)
+        IfCondition GreaterEqual(v, 2147483648) ThenBlock: { v = Subtract(v, 4294967296) }
+        ReturnValue(v)
+    }
+}
+
+// POSIX TZ parsing. Cursor in SQLDT.pp[24]; the string at SQLDT.pp[32].
+Function.SQLDT.PC {
+    Output: Integer
+    Body: { ReturnValue(BitwiseAnd(RDMEM_8(RDMEM_64(SQLDT.pp, 32), RDMEM_64(SQLDT.pp, 24)), 255)) }
+}
+
+Function.SQLDT.PAdv {
+    Body: { WRMEM_64(SQLDT.pp, 24, Add(RDMEM_64(SQLDT.pp, 24), 1)) }
+}
+
+// A zone name: 3+ letters, or <...>. 1 ok.
+Function.SQLDT.PName {
+    Output: Integer
+    Body: {
+        s = RDMEM_64(SQLDT.pp, 32)
+        i = RDMEM_64(SQLDT.pp, 24)
+        IfCondition EqualTo(BitwiseAnd(RDMEM_8(s, i), 255), 60) ThenBlock: {
+            i = Add(i, 1)
+            c0 = BitwiseAnd(RDMEM_8(s, i), 255)
+            WhileLoop And(NotEqual(c0, 62), NotEqual(c0, 0)) {
+                i = Add(i, 1)
+                c0 = BitwiseAnd(RDMEM_8(s, i), 255)
+            }
+            WRMEM_64(SQLDT.pp, 24, Add(i, 1))
+            IfCondition EqualTo(c0, 62) ThenBlock: { ReturnValue(1) }
+            ReturnValue(0)
+        }
+        n = 0
+        WhileLoop 1 {
+            c = SQLDT.Lc(SQLDT.PC())
+            IfCondition Or(LessThan(c, 97), GreaterThan(c, 122)) ThenBlock: {
+                IfCondition GreaterEqual(n, 3) ThenBlock: { ReturnValue(1) }
+                ReturnValue(0)
+            }
+            SQLDT.PAdv()
+            n = Add(n, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// [+-]hh[:mm[:ss]] in seconds; SQLDT.pp[40] = 1 when one was present.
+Function.SQLDT.PTime {
+    Output: Integer
+    Body: {
+        sg = 1
+        c = SQLDT.PC()
+        IfCondition EqualTo(c, 45) ThenBlock: {
+            sg = -1
+            SQLDT.PAdv()
+        }
+        IfCondition EqualTo(c, 43) ThenBlock: { SQLDT.PAdv() }
+        WRMEM_64(SQLDT.pp, 40, 0)
+        IfCondition EqualTo(SQLDT.IsDig(SQLDT.PC()), 0) ThenBlock: { ReturnValue(0) }
+        WRMEM_64(SQLDT.pp, 40, 1)
+        tot = 0
+        part = 0
+        WhileLoop LessThan(part, 3) {
+            v = 0
+            WhileLoop EqualTo(SQLDT.IsDig(SQLDT.PC()), 1) {
+                v = Add(Multiply(v, 10), Subtract(SQLDT.PC(), 48))
+                SQLDT.PAdv()
+            }
+            IfCondition EqualTo(part, 0) ThenBlock: { tot = Multiply(v, 3600) }
+            IfCondition EqualTo(part, 1) ThenBlock: { tot = Add(tot, Multiply(v, 60)) }
+            IfCondition EqualTo(part, 2) ThenBlock: { tot = Add(tot, v) }
+            part = Add(part, 1)
+            IfCondition Or(EqualTo(part, 3), NotEqual(SQLDT.PC(), 58)) ThenBlock: { ReturnValue(Multiply(sg, tot)) }
+            SQLDT.PAdv()
+        }
+        ReturnValue(Multiply(sg, tot))
+    }
+}
+
+Function.SQLDT.PNum {
+    Output: Integer
+    Body: {
+        v = 0
+        WhileLoop EqualTo(SQLDT.IsDig(SQLDT.PC()), 1) {
+            v = Add(Multiply(v, 10), Subtract(SQLDT.PC(), 48))
+            SQLDT.PAdv()
+        }
+        ReturnValue(v)
+    }
+}
+
+// A rule: kind (0 Jn, 1 n, 2 Mm.n.d), a, b, c, secs. Returns a 40-byte block.
+Function.SQLDT.PRule {
+    Output: Address
+    Body: {
+        r = Allocate(40)
+        c = SQLDT.PC()
+        IfCondition EqualTo(c, 74) ThenBlock: {
+            SQLDT.PAdv()
+            WRMEM_64(r, 0, 0)
+            WRMEM_64(r, 8, SQLDT.PNum())
+        } ElseBlock: {
+            IfCondition EqualTo(c, 77) ThenBlock: {
+                SQLDT.PAdv()
+                WRMEM_64(r, 0, 2)
+                WRMEM_64(r, 8, SQLDT.PNum())
+                IfCondition EqualTo(SQLDT.PC(), 46) ThenBlock: { SQLDT.PAdv() }
+                WRMEM_64(r, 16, SQLDT.PNum())
+                IfCondition EqualTo(SQLDT.PC(), 46) ThenBlock: { SQLDT.PAdv() }
+                WRMEM_64(r, 24, SQLDT.PNum())
+            } ElseBlock: {
+                WRMEM_64(r, 0, 1)
+                WRMEM_64(r, 8, SQLDT.PNum())
+            }
+        }
+        WRMEM_64(r, 32, 7200)
+        IfCondition EqualTo(SQLDT.PC(), 47) ThenBlock: {
+            SQLDT.PAdv()
+            WRMEM_64(r, 32, SQLDT.PTime())
+        }
+        ReturnValue(r)
+    }
+}
+
+// Default US rules when a DST name has no rule (glibc's fallback).
+Function.SQLDT.UsRules {
+    Body: {
+        a = Allocate(40)
+        WRMEM_64(a, 0, 2)
+        WRMEM_64(a, 8, 3)
+        WRMEM_64(a, 16, 2)
+        WRMEM_64(a, 24, 0)
+        WRMEM_64(a, 32, 7200)
+        b = Allocate(40)
+        WRMEM_64(b, 0, 2)
+        WRMEM_64(b, 8, 11)
+        WRMEM_64(b, 16, 1)
+        WRMEM_64(b, 24, 0)
+        WRMEM_64(b, 32, 7200)
+        SQLDT.r0 = a
+        SQLDT.r1 = b
+    }
+}
+
+// Parse a POSIX TZ string into stdoff/dstoff/r0/r1 (offsets east). 1 ok.
+Function.SQLDT.Posix {
+    Input: s: Address
+    Output: Integer
+    Body: {
+        WRMEM_64(SQLDT.pp, 32, s)
+        WRMEM_64(SQLDT.pp, 24, 0)
+        IfCondition EqualTo(SQLDT.PName(), 0) ThenBlock: { ReturnValue(0) }
+        o = SQLDT.PTime()
+        IfCondition EqualTo(RDMEM_64(SQLDT.pp, 40), 0) ThenBlock: { ReturnValue(0) }
+        SQLDT.stdoff = Subtract(0, o)
+        SQLDT.hasdst = 0
+        SQLDT.rule = 1
+        c = SQLDT.PC()
+        IfCondition Or(EqualTo(c, 0), EqualTo(c, 10)) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLDT.PName(), 0) ThenBlock: { ReturnValue(1) }
+        SQLDT.hasdst = 1
+        SQLDT.dstoff = Add(SQLDT.stdoff, 3600)
+        c = SQLDT.PC()
+        IfCondition And(NotEqual(c, 44), And(NotEqual(c, 0), NotEqual(c, 10))) ThenBlock: {
+            o2 = SQLDT.PTime()
+            IfCondition EqualTo(RDMEM_64(SQLDT.pp, 40), 1) ThenBlock: { SQLDT.dstoff = Subtract(0, o2) }
+        }
+        IfCondition NotEqual(SQLDT.PC(), 44) ThenBlock: {
+            SQLDT.UsRules()
+            ReturnValue(1)
+        }
+        SQLDT.PAdv()
+        SQLDT.r0 = SQLDT.PRule()
+        IfCondition NotEqual(SQLDT.PC(), 44) ThenBlock: {
+            SQLDT.UsRules()
+            ReturnValue(1)
+        }
+        SQLDT.PAdv()
+        SQLDT.r1 = SQLDT.PRule()
+        ReturnValue(1)
+    }
+}
+
+// Read a whole file into a heap buffer; length in SQLDT.pp[48]. 0 on failure.
+Function.SQLDT.ReadAll {
+    Input: path: Address
+    Output: Address
+    Body: {
+        fd = SystemCall(2, path, 0, 0)
+        IfCondition LessThan(fd, 0) ThenBlock: { ReturnValue(0) }
+        cap = 1048576
+        b = Allocate(cap)
+        n = 0
+        WhileLoop LessThan(n, cap) {
+            r = SystemCall(0, fd, Add(b, n), Subtract(cap, n))
+            IfCondition LessEqual(r, 0) ThenBlock: {
+                SystemCall(3, fd)
+                WRMEM_64(SQLDT.pp, 48, n)
+                ReturnValue(b)
+            }
+            n = Add(n, r)
+        }
+        SystemCall(3, fd)
+        WRMEM_64(SQLDT.pp, 48, n)
+        ReturnValue(b)
+    }
+}
+
+// Load a TZif file. 1 ok.
+Function.SQLDT.TzFile {
+    Input: path: Address
+    Output: Integer
+    Body: {
+        b = SQLDT.ReadAll(path)
+        IfCondition EqualTo(b, 0) ThenBlock: { ReturnValue(0) }
+        n = RDMEM_64(SQLDT.pp, 48)
+        IfCondition LessThan(n, 44) ThenBlock: { ReturnValue(0) }
+        IfCondition NotEqual(SQL.MemCmp(b, 4, "TZif", 4), 0) ThenBlock: { ReturnValue(0) }
+        ver = BitwiseAnd(RDMEM_8(b, 4), 255)
+        o = 0
+        tw = 4
+        // v1 block sizes
+        isut = SQLDT.Be32(b, 20)
+        isstd = SQLDT.Be32(b, 24)
+        leap = SQLDT.Be32(b, 28)
+        tcnt = SQLDT.Be32(b, 32)
+        tycnt = SQLDT.Be32(b, 36)
+        chcnt = SQLDT.Be32(b, 40)
+        IfCondition GreaterEqual(ver, 50) ThenBlock: {
+            o = Add(44, Add(Add(Add(Multiply(tcnt, 5), Multiply(tycnt, 6)), Add(chcnt, Multiply(leap, 8))), Add(isstd, isut)))
+            IfCondition GreaterThan(Add(o, 44), n) ThenBlock: { ReturnValue(0) }
+            isut = SQLDT.Be32(b, Add(o, 20))
+            isstd = SQLDT.Be32(b, Add(o, 24))
+            leap = SQLDT.Be32(b, Add(o, 28))
+            tcnt = SQLDT.Be32(b, Add(o, 32))
+            tycnt = SQLDT.Be32(b, Add(o, 36))
+            chcnt = SQLDT.Be32(b, Add(o, 40))
+            tw = 8
+        }
+        d = Add(o, 44)
+        need = Add(Add(Multiply(tcnt, Add(tw, 1)), Multiply(tycnt, 6)), Add(Add(chcnt, Multiply(leap, Add(tw, 4))), Add(isstd, isut)))
+        IfCondition GreaterThan(Add(d, need), n) ThenBlock: { ReturnValue(0) }
+        SQLDT.ntr = tcnt
+        SQLDT.trt = Allocate(Add(Multiply(tcnt, 8), 8))
+        SQLDT.tri = Allocate(Add(tcnt, 8))
+        k = 0
+        WhileLoop LessThan(k, tcnt) {
+            IfCondition EqualTo(tw, 8) ThenBlock: {
+                WRMEM_64(SQLDT.trt, Multiply(k, 8), SQLDT.Be64(b, Add(d, Multiply(k, 8))))
+            } ElseBlock: {
+                WRMEM_64(SQLDT.trt, Multiply(k, 8), SQLDT.Bes32(b, Add(d, Multiply(k, 4))))
+            }
+            WRMEM_8(SQLDT.tri, k, RDMEM_8(b, Add(Add(d, Multiply(tcnt, tw)), k)))
+            k = Add(k, 1)
+        }
+        ty = Add(d, Multiply(tcnt, Add(tw, 1)))
+        SQLDT.ntyp = tycnt
+        SQLDT.toff = Allocate(Add(Multiply(tycnt, 8), 8))
+        SQLDT.tdst = Allocate(Add(tycnt, 8))
+        k = 0
+        WhileLoop LessThan(k, tycnt) {
+            WRMEM_64(SQLDT.toff, Multiply(k, 8), SQLDT.Bes32(b, Add(ty, Multiply(k, 6))))
+            WRMEM_8(SQLDT.tdst, k, RDMEM_8(b, Add(Add(ty, Multiply(k, 6)), 4)))
+            k = Add(k, 1)
+        }
+        SQLDT.rule = 0
+        IfCondition EqualTo(tw, 8) ThenBlock: {
+            f = Add(d, need)
+            IfCondition And(LessThan(f, n), EqualTo(RDMEM_8(b, f), 10)) ThenBlock: {
+                e = Add(f, 1)
+                WhileLoop And(LessThan(e, n), NotEqual(RDMEM_8(b, e), 10)) { e = Add(e, 1) }
+                IfCondition GreaterThan(e, Add(f, 1)) ThenBlock: {
+                    WRMEM_8(b, e, 0)
+                    IfCondition EqualTo(SQLDT.Posix(Add(b, Add(f, 1))), 0) ThenBlock: { SQLDT.rule = 0 }
+                }
+            }
+        }
+        ReturnValue(1)
+    }
+}
+
+// Load the zone once: $TZ, else /etc/localtime; anything unusable is UTC.
+Function.SQLDT.TzLoad {
+    Body: {
+        IfCondition NotEqual(SQLDT.tzst, 0) ThenBlock: { ReturnValue(0) }
+        SQLDT.tzst = 1
+        IfCondition EqualTo(SQLDT.pp, 0) ThenBlock: { SQLDT.pp = Allocate(64) }
+        SQLDT.ntr = 0
+        SQLDT.ntyp = 0
+        SQLDT.rule = 0
+        env = SQLDT.ReadAll("/proc/self/environ")
+        tz = 0
+        IfCondition NotEqual(env, 0) ThenBlock: {
+            n = RDMEM_64(SQLDT.pp, 48)
+            i = 0
+            WhileLoop LessThan(i, n) {
+                IfCondition And(LessThan(Add(i, 3), n), EqualTo(SQL.MemCmp(Add(env, i), 3, "TZ=", 3), 0)) ThenBlock: {
+                    tz = Add(env, Add(i, 3))
+                    i = n
+                } ElseBlock: {
+                    WhileLoop And(LessThan(i, n), NotEqual(RDMEM_8(env, i), 0)) { i = Add(i, 1) }
+                    i = Add(i, 1)
+                }
+            }
+        }
+        IfCondition EqualTo(tz, 0) ThenBlock: {
+            SQLDT.TzFile("/etc/localtime")
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(RDMEM_8(tz, 0), 58) ThenBlock: { tz = Add(tz, 1) }
+        IfCondition EqualTo(RDMEM_8(tz, 0), 0) ThenBlock: { ReturnValue(0) }
+        IfCondition EqualTo(RDMEM_8(tz, 0), 47) ThenBlock: {
+            IfCondition EqualTo(SQLDT.TzFile(tz), 1) ThenBlock: { ReturnValue(0) }
+        } ElseBlock: {
+            IfCondition EqualTo(SQLDT.TzFile(StringConcat("/usr/share/zoneinfo/", tz)), 1) ThenBlock: { ReturnValue(0) }
+        }
+        SQLDT.ntr = 0
+        SQLDT.ntyp = 0
+        IfCondition EqualTo(SQLDT.Posix(tz), 0) ThenBlock: { SQLDT.rule = 0 }
+    }
+}
+
+// glibc compute_change: UTC second a rule fires in year y, given the offset
+// in force before it.
+Function.SQLDT.Change {
+    Input: r: Address
+    Input: y: Integer
+    Input: off: Integer
+    Output: Integer
+    Body: {
+        t = Multiply(SQLDT.DaysFrom(y, 1, 1), 86400)
+        leap = 0
+        IfCondition And(EqualTo(Modulo(y, 4), 0), Or(NotEqual(Modulo(y, 100), 0), EqualTo(Modulo(y, 400), 0))) ThenBlock: { leap = 1 }
+        k = RDMEM_64(r, 0)
+        IfCondition EqualTo(k, 0) ThenBlock: {
+            jn = RDMEM_64(r, 8)
+            t = Add(t, Multiply(Subtract(jn, 1), 86400))
+            IfCondition And(GreaterEqual(jn, 60), EqualTo(leap, 1)) ThenBlock: { t = Add(t, 86400) }
+        }
+        IfCondition EqualTo(k, 1) ThenBlock: { t = Add(t, Multiply(RDMEM_64(r, 8), 86400)) }
+        IfCondition EqualTo(k, 2) ThenBlock: {
+            m = RDMEM_64(r, 8)
+            wk = RDMEM_64(r, 16)
+            dw = RDMEM_64(r, 24)
+            first = SQLDT.DaysFrom(y, m, 1)
+            nxt = SQLDT.DaysFrom(y, Add(m, 1), 1)
+            IfCondition EqualTo(m, 12) ThenBlock: { nxt = SQLDT.DaysFrom(Add(y, 1), 1, 1) }
+            mlen = Subtract(nxt, first)
+            dow = Modulo(Add(Modulo(Add(first, 4), 7), 7), 7)
+            dd = Subtract(dw, dow)
+            IfCondition LessThan(dd, 0) ThenBlock: { dd = Add(dd, 7) }
+            i = 1
+            WhileLoop LessThan(i, wk) {
+                IfCondition GreaterEqual(Add(dd, 7), mlen) ThenBlock: { i = wk } ElseBlock: {
+                    dd = Add(dd, 7)
+                    i = Add(i, 1)
+                }
+            }
+            t = Multiply(Add(first, dd), 86400)
+        }
+        ReturnValue(Add(Subtract(t, off), RDMEM_64(r, 32)))
+    }
+}
+
+Function.SQLDT.RuleOff {
+    Input: t: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLDT.hasdst, 0) ThenBlock: { ReturnValue(SQLDT.stdoff) }
+        SQLDT.Civil(SQLDT.FloorDiv(t, 86400))
+        y = RDMEM_64(SQLDT.pp, 0)
+        c0 = SQLDT.Change(SQLDT.r0, y, SQLDT.stdoff)
+        c1 = SQLDT.Change(SQLDT.r1, y, SQLDT.dstoff)
+        dst = 0
+        IfCondition GreaterThan(c0, c1) ThenBlock: {
+            IfCondition Or(LessThan(t, c1), GreaterEqual(t, c0)) ThenBlock: { dst = 1 }
+        } ElseBlock: {
+            IfCondition And(GreaterEqual(t, c0), LessThan(t, c1)) ThenBlock: { dst = 1 }
+        }
+        IfCondition EqualTo(dst, 1) ThenBlock: { ReturnValue(SQLDT.dstoff) }
+        ReturnValue(SQLDT.stdoff)
+    }
+}
+
+// UTC offset (seconds east) at unix time t, as glibc's __tzfile_compute.
+Function.SQLDT.Off {
+    Input: t: Integer
+    Output: Integer
+    Body: {
+        SQLDT.TzLoad()
+        n = SQLDT.ntr
+        IfCondition Or(EqualTo(n, 0), LessThan(t, RDMEM_64(SQLDT.trt, 0))) ThenBlock: {
+            IfCondition And(EqualTo(n, 0), EqualTo(SQLDT.rule, 1)) ThenBlock: { ReturnValue(SQLDT.RuleOff(t)) }
+            IfCondition EqualTo(SQLDT.ntyp, 0) ThenBlock: { ReturnValue(0) }
+            i = 0
+            WhileLoop And(LessThan(i, SQLDT.ntyp), NotEqual(RDMEM_8(SQLDT.tdst, i), 0)) { i = Add(i, 1) }
+            IfCondition EqualTo(i, SQLDT.ntyp) ThenBlock: { i = 0 }
+            ReturnValue(RDMEM_64(SQLDT.toff, Multiply(i, 8)))
+        }
+        IfCondition GreaterEqual(t, RDMEM_64(SQLDT.trt, Multiply(Subtract(n, 1), 8))) ThenBlock: {
+            IfCondition EqualTo(SQLDT.rule, 1) ThenBlock: { ReturnValue(SQLDT.RuleOff(t)) }
+            ty = BitwiseAnd(RDMEM_8(SQLDT.tri, Subtract(n, 1)), 255)
+            ReturnValue(RDMEM_64(SQLDT.toff, Multiply(ty, 8)))
+        }
+        lo = 0
+        hi = Subtract(n, 1)
+        // largest lo with trt[lo] <= t
+        WhileLoop LessThan(lo, hi) {
+            mid = Divide(Add(Add(lo, hi), 1), 2)
+            IfCondition LessEqual(RDMEM_64(SQLDT.trt, Multiply(mid, 8)), t) ThenBlock: { lo = mid } ElseBlock: { hi = Subtract(mid, 1) }
+        }
+        ty2 = BitwiseAnd(RDMEM_8(SQLDT.tri, lo), 255)
+        ReturnValue(RDMEM_64(SQLDT.toff, Multiply(ty2, 8)))
+    }
+}
+
+// toLocaltime: shift a UTC DateTime to local time. 0 ok.
+Function.SQLDT.ToLocal {
+    Input: p: Address
+    Output: Integer
+    Body: {
+        SQLDT.JD(p)
+        j = RDMEM_64(p, 0)
+        diff = 0
+        t = Subtract(Divide(j, 1000), 210866760000)
+        IfCondition Or(LessThan(j, 210866760000000), GreaterThan(j, 213014145600000)) ThenBlock: {
+            x = SQLDT.Copy(p)
+            SQLDT.YMDHMS(x)
+            xy = RDMEM_64(x, 8)
+            diff = Subtract(Add(2000, Modulo(xy, 4)), xy)
+            WRMEM_64(x, 8, Add(xy, diff))
+            WRMEM_64(x, 64, 0)
+            SQLDT.JD(x)
+            t = Subtract(Divide(RDMEM_64(x, 0), 1000), 210866760000)
+        }
+        lt = Add(t, SQLDT.Off(t))
+        days = SQLDT.FloorDiv(lt, 86400)
+        sec = Subtract(lt, Multiply(days, 86400))
+        SQLDT.Civil(days)
+        WRMEM_64(p, 8, Subtract(RDMEM_64(SQLDT.pp, 0), diff))
+        WRMEM_64(p, 16, RDMEM_64(SQLDT.pp, 8))
+        WRMEM_64(p, 24, RDMEM_64(SQLDT.pp, 16))
+        WRMEM_64(p, 32, Divide(sec, 3600))
+        WRMEM_64(p, 40, Modulo(Divide(sec, 60), 60))
+        // tm_sec + (iJD%1000)*0.001
+        frac = Float_Mul(Float_FromInt(Modulo(j, 1000)), 4562254508917369340)
+        WRMEM_64(p, 56, Float_Add(Float_FromInt(Modulo(sec, 60)), frac))
+        WRMEM_64(p, 72, 1)
+        WRMEM_64(p, 80, 1)
+        WRMEM_64(p, 64, 0)
+        WRMEM_64(p, 96, 0)
+        WRMEM_64(p, 48, 0)
+        WRMEM_64(p, 104, 0)
+        ReturnValue(0)
+    }
+}
+
+// ---------------------------------------------------------------- modifiers
+
+// autoAdjustDate.
+Function.SQLDT.Auto {
+    Input: p: Address
+    Body: {
+        IfCondition Or(EqualTo(RDMEM_64(p, 96), 0), NotEqual(RDMEM_64(p, 64), 0)) ThenBlock: {
+            WRMEM_64(p, 96, 0)
+            ReturnValue(0)
+        }
+        s = RDMEM_64(p, 56)
+        IfCondition And(EqualTo(Float_Ge(s, Float_FromInt(-210866760000)), 1), EqualTo(Float_Le(s, Float_FromInt(253402300799)), 1)) ThenBlock: {
+            r = Float_Add(Float_Mul(s, 4652007308841189376), 4821095737979060224)
+            SQLDT.Clear(p)
+            WRMEM_64(p, 0, Float_ToInt(Float_Add(r, 4602678819172646912)))
+            WRMEM_64(p, 64, 1)
+            WRMEM_64(p, 96, 0)
+        }
+    }
+}
+
+// Month arithmetic carry: p->M into 1..12, adjusting p->Y.
+Function.SQLDT.MonthNorm {
+    Input: p: Address
+    Body: {
+        M = RDMEM_64(p, 16)
+        x = Divide(Subtract(M, 12), 12)
+        IfCondition GreaterThan(M, 0) ThenBlock: { x = Divide(Subtract(M, 1), 12) }
+        WRMEM_64(p, 8, Add(RDMEM_64(p, 8), x))
+        WRMEM_64(p, 16, Subtract(M, Multiply(x, 12)))
+    }
+}
+
+// The 'utc' modifier.
+Function.SQLDT.ToUtc {
+    Input: p: Address
+    Body: {
+        IfCondition EqualTo(RDMEM_64(p, 120), 0) ThenBlock: {
+            SQLDT.JD(p)
+            orig = RDMEM_64(p, 0)
+            guess = orig
+            er = 0
+            cnt = 0
+            again = 1
+            WhileLoop EqualTo(again, 1) {
+                guess = Subtract(guess, er)
+                nw = SQLDT.New()
+                WRMEM_64(nw, 0, guess)
+                WRMEM_64(nw, 64, 1)
+                SQLDT.ToLocal(nw)
+                SQLDT.JD(nw)
+                er = Subtract(RDMEM_64(nw, 0), orig)
+                again = 0
+                IfCondition NotEqual(er, 0) ThenBlock: {
+                    IfCondition LessThan(cnt, 3) ThenBlock: { again = 1 }
+                    cnt = Add(cnt, 1)
+                }
+            }
+            MemorySet(p, 0, 136)
+            WRMEM_64(p, 0, guess)
+            WRMEM_64(p, 64, 1)
+            WRMEM_64(p, 120, 1)
+            WRMEM_64(p, 128, 0)
+        }
+    }
+}
+
+// (+|-)HH:MM[:SS.FFF] at z2: add or subtract the time. 0 ok.
+Function.SQLDT.AddHms {
+    Input: z2: Address
+    Input: neg: Integer
+    Input: p: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQLDT.IsDig(SQLDT.At(z2, 0)), 0) ThenBlock: { z2 = Add(z2, 1) }
+        tx = SQLDT.New()
+        IfCondition NotEqual(SQLDT.ParseHms(z2, 0, tx), 0) ThenBlock: { ReturnValue(1) }
+        SQLDT.JD(tx)
+        v = Subtract(RDMEM_64(tx, 0), 43200000)
+        day = Divide(v, 86400000)
+        v = Subtract(v, Multiply(day, 86400000))
+        IfCondition EqualTo(neg, 1) ThenBlock: { v = Subtract(0, v) }
+        SQLDT.JD(p)
+        SQLDT.Clear(p)
+        WRMEM_64(p, 0, Add(RDMEM_64(p, 0), v))
+        ReturnValue(0)
+    }
+}
+
+// The numeric modifiers: NNN units, (+|-)YYYY-MM-DD[ HH:MM...], (+|-)HH:MM.
+Function.SQLDT.ModNum {
+    Input: z: Address
+    Input: p: Address
+    Output: Integer
+    Body: {
+        z0 = SQLDT.At(z, 0)
+        n = 1
+        stop = 0
+        WhileLoop And(NotEqual(SQLDT.At(z, n), 0), EqualTo(stop, 0)) {
+            c = SQLDT.At(z, n)
+            IfCondition Or(EqualTo(c, 58), EqualTo(SQLX.IsSpace(c), 1)) ThenBlock: { stop = 1 } ElseBlock: {
+                IfCondition EqualTo(c, 45) ThenBlock: {
+                    IfCondition And(EqualTo(n, 5), GreaterEqual(SQLDT.Dig(z, 1, 4, 0, 14712), 0)) ThenBlock: { stop = 1 }
+                    IfCondition And(EqualTo(n, 6), GreaterEqual(SQLDT.Dig(z, 1, 5, 0, 14712), 0)) ThenBlock: { stop = 1 }
+                }
+                IfCondition EqualTo(stop, 0) ThenBlock: { n = Add(n, 1) }
+            }
+        }
+        cp = SQL.Str(z, n)
+        IfCondition EqualTo(SQLDT.IsNum(cp), 0) ThenBlock: { ReturnValue(1) }
+        r = SQL.ParseReal(cp)
+        z2 = z
+        IfCondition EqualTo(SQLDT.At(z, n), 45) ThenBlock: {
+            IfCondition And(NotEqual(z0, 43), NotEqual(z0, 45)) ThenBlock: { ReturnValue(1) }
+            yd = 4
+            IfCondition EqualTo(n, 6) ThenBlock: { yd = 5 }
+            Y = SQLDT.Dig(z, 1, yd, 0, 14712)
+            IfCondition Or(LessThan(Y, 0), NotEqual(SQLDT.At(z, Add(1, yd)), 45)) ThenBlock: { ReturnValue(1) }
+            M = SQLDT.Dig(z, Add(2, yd), 2, 0, 12)
+            IfCondition Or(LessThan(M, 0), NotEqual(SQLDT.At(z, Add(4, yd)), 45)) ThenBlock: { ReturnValue(1) }
+            D = SQLDT.Dig(z, Add(5, yd), 2, 0, 31)
+            IfCondition LessThan(D, 0) ThenBlock: { ReturnValue(1) }
+            IfCondition EqualTo(n, 6) ThenBlock: { z = Add(z, 1) }
+            IfCondition GreaterEqual(M, 12) ThenBlock: { ReturnValue(1) }
+            IfCondition GreaterEqual(D, 31) ThenBlock: { ReturnValue(1) }
+            SQLDT.YMDHMS(p)
+            WRMEM_64(p, 64, 0)
+            IfCondition EqualTo(z0, 45) ThenBlock: {
+                WRMEM_64(p, 8, Subtract(RDMEM_64(p, 8), Y))
+                WRMEM_64(p, 16, Subtract(RDMEM_64(p, 16), M))
+                D = Subtract(0, D)
+            } ElseBlock: {
+                WRMEM_64(p, 8, Add(RDMEM_64(p, 8), Y))
+                WRMEM_64(p, 16, Add(RDMEM_64(p, 16), M))
+            }
+            SQLDT.MonthNorm(p)
+            SQLDT.Floor(p)
+            SQLDT.JD(p)
+            WRMEM_64(p, 80, 0)
+            WRMEM_64(p, 72, 0)
+            WRMEM_64(p, 0, Add(RDMEM_64(p, 0), Multiply(D, 86400000)))
+            IfCondition EqualTo(SQLDT.At(z, 11), 0) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(SQLX.IsSpace(SQLDT.At(z, 11)), 0) ThenBlock: { ReturnValue(1) }
+            hh = SQLDT.Dig(z, 12, 2, 0, 24)
+            IfCondition Or(LessThan(hh, 0), NotEqual(SQLDT.At(z, 14), 58)) ThenBlock: { ReturnValue(1) }
+            IfCondition LessThan(SQLDT.Dig(z, 15, 2, 0, 59), 0) ThenBlock: { ReturnValue(1) }
+            z2 = Add(z, 12)
+            n = 2
+        }
+        IfCondition EqualTo(SQLDT.At(z2, n), 58) ThenBlock: {
+            ng = 0
+            IfCondition EqualTo(z0, 45) ThenBlock: { ng = 1 }
+            ReturnValue(SQLDT.AddHms(z2, ng, p))
+        }
+        // NNN units
+        u = Add(z, n)
+        WhileLoop EqualTo(SQLX.IsSpace(SQLDT.At(u, 0)), 1) { u = Add(u, 1) }
+        un = StringLength(u)
+        IfCondition Or(LessThan(un, 3), GreaterThan(un, 10)) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLDT.Lc(SQLDT.At(u, Subtract(un, 1))), 115) ThenBlock: { un = Subtract(un, 1) }
+        SQLDT.JD(p)
+        rnd = 4602678819172646912
+        IfCondition EqualTo(Float_Lt(r, 0), 1) ThenBlock: { rnd = -4620693217682128896 }
+        WRMEM_64(p, 88, 0)
+        rc = 1
+        i = 0
+        WhileLoop And(LessThan(i, 6), EqualTo(rc, 1)) {
+            nm = "second"
+            lim = 4826279921171038208
+            xf = 4607182418800017408
+            IfCondition EqualTo(i, 1) ThenBlock: {
+                nm = "minute"
+                lim = 4799753613129809920
+                xf = 4633641066610819072
+            }
+            IfCondition EqualTo(i, 2) ThenBlock: {
+                nm = "hour"
+                lim = 4773260583568932864
+                xf = 4660134898793709568
+            }
+            IfCondition EqualTo(i, 3) ThenBlock: {
+                nm = "day"
+                lim = 4707527746559934464
+                xf = 4680673776000565248
+            }
+            IfCondition EqualTo(i, 4) ThenBlock: {
+                nm = "month"
+                lim = 4685306087207862272
+                xf = 4702820688963043328
+            }
+            IfCondition EqualTo(i, 5) ThenBlock: {
+                nm = "year"
+                lim = 4669314171618197504
+                xf = 4719230590769954816
+            }
+            IfCondition And(EqualTo(StringLength(nm), un), EqualTo(SQLDT.IEq(nm, u, un), 1)) ThenBlock: {
+                IfCondition And(EqualTo(Float_Gt(r, Float_Neg(lim)), 1), EqualTo(Float_Lt(r, lim), 1)) ThenBlock: {
+                    IfCondition EqualTo(i, 4) ThenBlock: {
+                        SQLDT.YMDHMS(p)
+                        ir = Float_ToInt(r)
+                        WRMEM_64(p, 16, Add(RDMEM_64(p, 16), ir))
+                        SQLDT.MonthNorm(p)
+                        SQLDT.Floor(p)
+                        WRMEM_64(p, 64, 0)
+                        r = Float_Sub(r, Float_FromInt(ir))
+                    }
+                    IfCondition EqualTo(i, 5) ThenBlock: {
+                        SQLDT.YMDHMS(p)
+                        iy = Float_ToInt(r)
+                        WRMEM_64(p, 8, Add(RDMEM_64(p, 8), iy))
+                        SQLDT.Floor(p)
+                        WRMEM_64(p, 64, 0)
+                        r = Float_Sub(r, Float_FromInt(iy))
+                    }
+                    SQLDT.JD(p)
+                    dd = Float_ToInt(Float_Add(Float_Mul(Float_Mul(r, 4652007308841189376), xf), rnd))
+                    WRMEM_64(p, 0, Add(RDMEM_64(p, 0), dd))
+                    rc = 0
+                }
+            }
+            i = Add(i, 1)
+        }
+        SQLDT.Clear(p)
+        ReturnValue(rc)
+    }
+}
+
+// parseModifier: 0 ok, 1 not understood.
+Function.SQLDT.Mod {
+    Input: z: Address
+    Input: idx: Integer
+    Input: p: Address
+    Output: Integer
+    Body: {
+        c = SQLDT.Lc(SQLDT.At(z, 0))
+        IfCondition EqualTo(c, 97) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "auto", -1), 1) ThenBlock: {
+                IfCondition GreaterThan(idx, 1) ThenBlock: { ReturnValue(1) }
+                SQLDT.Auto(p)
+                ReturnValue(0)
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 99) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "ceiling", -1), 1) ThenBlock: {
+                SQLDT.JD(p)
+                SQLDT.Clear(p)
+                WRMEM_64(p, 88, 0)
+                ReturnValue(0)
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 102) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "floor", -1), 1) ThenBlock: {
+                SQLDT.JD(p)
+                WRMEM_64(p, 0, Subtract(RDMEM_64(p, 0), Multiply(RDMEM_64(p, 88), 86400000)))
+                SQLDT.Clear(p)
+                ReturnValue(0)
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 106) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "julianday", -1), 1) ThenBlock: {
+                IfCondition GreaterThan(idx, 1) ThenBlock: { ReturnValue(1) }
+                IfCondition And(NotEqual(RDMEM_64(p, 64), 0), NotEqual(RDMEM_64(p, 96), 0)) ThenBlock: {
+                    WRMEM_64(p, 96, 0)
+                    ReturnValue(0)
+                }
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 108) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "localtime", -1), 1) ThenBlock: {
+                rc = 0
+                IfCondition EqualTo(RDMEM_64(p, 128), 0) ThenBlock: { rc = SQLDT.ToLocal(p) }
+                WRMEM_64(p, 120, 0)
+                WRMEM_64(p, 128, 1)
+                ReturnValue(rc)
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 117) ThenBlock: {
+            IfCondition And(EqualTo(SQLDT.IEq(z, "unixepoch", -1), 1), NotEqual(RDMEM_64(p, 96), 0)) ThenBlock: {
+                IfCondition GreaterThan(idx, 1) ThenBlock: { ReturnValue(1) }
+                r = Float_Add(Float_Mul(RDMEM_64(p, 56), 4652007308841189376), 4821095737979060224)
+                IfCondition And(EqualTo(Float_Ge(r, 0), 1), EqualTo(Float_Lt(r, 4826279906259230720), 1)) ThenBlock: {
+                    SQLDT.Clear(p)
+                    WRMEM_64(p, 0, Float_ToInt(Float_Add(r, 4602678819172646912)))
+                    WRMEM_64(p, 64, 1)
+                    WRMEM_64(p, 96, 0)
+                    ReturnValue(0)
+                }
+                ReturnValue(1)
+            }
+            IfCondition EqualTo(SQLDT.IEq(z, "utc", -1), 1) ThenBlock: {
+                SQLDT.ToUtc(p)
+                ReturnValue(0)
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 119) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "weekday ", 8), 1) ThenBlock: {
+                w = Add(z, 8)
+                IfCondition EqualTo(SQLDT.IsNum(w), 1) ThenBlock: {
+                    r2 = SQL.ParseReal(w)
+                    IfCondition And(EqualTo(Float_Ge(r2, 0), 1), EqualTo(Float_Lt(r2, 4619567317775286272), 1)) ThenBlock: {
+                        wn = Float_ToInt(r2)
+                        IfCondition EqualTo(Float_Eq(Float_FromInt(wn), r2), 1) ThenBlock: {
+                            SQLDT.YMDHMS(p)
+                            WRMEM_64(p, 48, 0)
+                            WRMEM_64(p, 64, 0)
+                            SQLDT.JD(p)
+                            Zd = Modulo(Divide(Add(RDMEM_64(p, 0), 129600000), 86400000), 7)
+                            IfCondition GreaterThan(Zd, wn) ThenBlock: { Zd = Subtract(Zd, 7) }
+                            WRMEM_64(p, 0, Add(RDMEM_64(p, 0), Multiply(Subtract(wn, Zd), 86400000)))
+                            SQLDT.Clear(p)
+                            ReturnValue(0)
+                        }
+                    }
+                }
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(c, 115) ThenBlock: {
+            IfCondition EqualTo(SQLDT.IEq(z, "start of ", 9), 0) ThenBlock: {
+                IfCondition Or(EqualTo(SQLDT.IEq(z, "subsec", -1), 1), EqualTo(SQLDT.IEq(z, "subsecond", -1), 1)) ThenBlock: {
+                    WRMEM_64(p, 112, 1)
+                    ReturnValue(0)
+                }
+                ReturnValue(1)
+            }
+            IfCondition And(EqualTo(RDMEM_64(p, 64), 0), And(EqualTo(RDMEM_64(p, 72), 0), EqualTo(RDMEM_64(p, 80), 0))) ThenBlock: { ReturnValue(1) }
+            u = Add(z, 9)
+            SQLDT.YMD(p)
+            WRMEM_64(p, 80, 1)
+            WRMEM_64(p, 32, 0)
+            WRMEM_64(p, 40, 0)
+            WRMEM_64(p, 56, 0)
+            WRMEM_64(p, 96, 0)
+            WRMEM_64(p, 48, 0)
+            WRMEM_64(p, 64, 0)
+            IfCondition EqualTo(SQLDT.IEq(u, "month", -1), 1) ThenBlock: {
+                WRMEM_64(p, 24, 1)
+                ReturnValue(0)
+            }
+            IfCondition EqualTo(SQLDT.IEq(u, "year", -1), 1) ThenBlock: {
+                WRMEM_64(p, 16, 1)
+                WRMEM_64(p, 24, 1)
+                ReturnValue(0)
+            }
+            IfCondition EqualTo(SQLDT.IEq(u, "day", -1), 1) ThenBlock: { ReturnValue(0) }
+            ReturnValue(1)
+        }
+        IfCondition Or(Or(EqualTo(c, 43), EqualTo(c, 45)), EqualTo(SQLDT.IsDig(c), 1)) ThenBlock: {
+            ReturnValue(SQLDT.ModNum(z, p))
+        }
+        ReturnValue(1)
+    }
+}
+
+// NUL-terminated text of a value (sqlite3_value_text); 0 for NULL.
+Function.SQLDT.Z {
+    Input: v: Address
+    Output: Address
+    Body: {
+        IfCondition EqualTo(SQLFN.Bytes(v), 0) ThenBlock: { ReturnValue(0) }
+        ReturnValue(SQL.Str(SQLFN.tp, SQLFN.tn))
+    }
+}
+
+// isDate over args[0..argc): 0 ok, the result in p.
+Function.SQLDT.IsDate {
+    Input: a: Address
+    Input: argc: Integer
+    Input: p: Address
+    Output: Integer
+    Body: {
+        MemorySet(p, 0, 136)
+        IfCondition EqualTo(argc, 0) ThenBlock: { ReturnValue(SQLDT.SetNow(p)) }
+        v0 = RDMEM_64(a, 0)
+        IfCondition EqualTo(SQL.IsNull(v0), 1) ThenBlock: { ReturnValue(1) }
+        t = SQL.VTag(v0)
+        IfCondition Or(EqualTo(t, SQLV.INT), EqualTo(t, SQLV.REAL)) ThenBlock: {
+            SQLDT.SetRaw(p, SQL.AsReal(v0))
+        } ElseBlock: {
+            z = SQLDT.Z(v0)
+            IfCondition EqualTo(z, 0) ThenBlock: { ReturnValue(1) }
+            IfCondition NotEqual(SQLDT.ParseDT(z, p), 0) ThenBlock: { ReturnValue(1) }
+        }
+        i = 1
+        WhileLoop LessThan(i, argc) {
+            zm = SQLDT.Z(RDMEM_64(a, Multiply(i, 8)))
+            IfCondition EqualTo(zm, 0) ThenBlock: { ReturnValue(1) }
+            IfCondition NotEqual(SQLDT.Mod(zm, i, p), 0) ThenBlock: { ReturnValue(1) }
+            i = Add(i, 1)
+        }
+        SQLDT.JD(p)
+        IfCondition NotEqual(RDMEM_64(p, 104), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQLDT.ValidJD(RDMEM_64(p, 0)), 0) ThenBlock: { ReturnValue(1) }
+        IfCondition And(EqualTo(argc, 1), And(NotEqual(RDMEM_64(p, 72), 0), GreaterThan(RDMEM_64(p, 24), 28))) ThenBlock: {
+            WRMEM_64(p, 72, 0)
+        }
+        ReturnValue(0)
+    }
+}
+
+// ---------------------------------------------------------------- output
+
+// printf("%0<w>d") (zero 1) or "%<w>d" (zero 0) into the builder.
+Function.SQLDT.PutInt {
+    Input: v: Integer
+    Input: w: Integer
+    Input: zero: Integer
+    Body: {
+        neg = 0
+        IfCondition LessThan(v, 0) ThenBlock: {
+            neg = 1
+            v = Subtract(0, v)
+        }
+        ds = NumberToString(v)
+        nd = StringLength(ds)
+        pad = Subtract(w, Add(nd, neg))
+        IfCondition EqualTo(zero, 1) ThenBlock: {
+            IfCondition EqualTo(neg, 1) ThenBlock: { SQLFN.SBChar(45) }
+            SQLFN.SBRep(48, pad)
+        } ElseBlock: {
+            SQLFN.SBRep(32, pad)
+            IfCondition EqualTo(neg, 1) ThenBlock: { SQLFN.SBChar(45) }
+        }
+        SQLFN.SBAdd(ds, nd)
+    }
+}
+
+Function.SQLDT.Put2 {
+    Input: v: Integer
+    Body: { SQLDT.PutInt(v, 2, 1) }
+}
+
+// printf of one double through SQLFN.Printf.
+Function.SQLDT.PutReal {
+    Input: fmt: Address
+    Input: r: Integer
+    Body: {
+        a = SQL.Bump(8)
+        WRMEM_64(a, 0, SQL.Real(r))
+        sb = SQLFN.sb
+        sn = SQLFN.sbn
+        sc = SQLFN.sbc
+        v = SQLFN.Printf(fmt, a, 1)
+        SQLFN.sb = sb
+        SQLFN.sbn = sn
+        SQLFN.sbc = sc
+        SQLFN.SBAdd(SQL.VTxt(v), SQL.VBits(v))
+    }
+}
+
+// "SS" or "SS.SSS" seconds.
+Function.SQLDT.PutSec {
+    Input: p: Address
+    Body: {
+        s = RDMEM_64(p, 56)
+        IfCondition NotEqual(RDMEM_64(p, 112), 0) ThenBlock: {
+            si = Float_ToInt(Float_Add(Float_Mul(4652007308841189376, s), 4602678819172646912))
+            SQLFN.SBChar(Add(48, Modulo(Divide(si, 10000), 10)))
+            SQLFN.SBChar(Add(48, Modulo(Divide(si, 1000), 10)))
+            SQLFN.SBChar(46)
+            SQLFN.SBChar(Add(48, Modulo(Divide(si, 100), 10)))
+            SQLFN.SBChar(Add(48, Modulo(Divide(si, 10), 10)))
+            SQLFN.SBChar(Add(48, Modulo(si, 10)))
+        } ElseBlock: {
+            si2 = Float_ToInt(s)
+            SQLFN.SBChar(Add(48, Modulo(Divide(si2, 10), 10)))
+            SQLFN.SBChar(Add(48, Modulo(si2, 10)))
+        }
+    }
+}
+
+// datetimeFunc/dateFunc's fixed-width date: [-]YYYY-MM-DD.
+Function.SQLDT.PutDate {
+    Input: p: Address
+    Body: {
+        Y = RDMEM_64(p, 8)
+        IfCondition LessThan(Y, 0) ThenBlock: {
+            SQLFN.SBChar(45)
+            Y = Subtract(0, Y)
+        }
+        SQLFN.SBChar(Add(48, Modulo(Divide(Y, 1000), 10)))
+        SQLFN.SBChar(Add(48, Modulo(Divide(Y, 100), 10)))
+        SQLFN.SBChar(Add(48, Modulo(Divide(Y, 10), 10)))
+        SQLFN.SBChar(Add(48, Modulo(Y, 10)))
+        SQLFN.SBChar(45)
+        M = RDMEM_64(p, 16)
+        SQLFN.SBChar(Add(48, Modulo(Divide(M, 10), 10)))
+        SQLFN.SBChar(Add(48, Modulo(M, 10)))
+        SQLFN.SBChar(45)
+        D = RDMEM_64(p, 24)
+        SQLFN.SBChar(Add(48, Modulo(Divide(D, 10), 10)))
+        SQLFN.SBChar(Add(48, Modulo(D, 10)))
+    }
+}
+
+Function.SQLDT.PutTime {
+    Input: p: Address
+    Body: {
+        h = RDMEM_64(p, 32)
+        SQLFN.SBChar(Add(48, Modulo(Divide(h, 10), 10)))
+        SQLFN.SBChar(Add(48, Modulo(h, 10)))
+        SQLFN.SBChar(58)
+        m = RDMEM_64(p, 40)
+        SQLFN.SBChar(Add(48, Modulo(Divide(m, 10), 10)))
+        SQLFN.SBChar(Add(48, Modulo(m, 10)))
+        SQLFN.SBChar(58)
+        SQLDT.PutSec(p)
+    }
+}
+
+Function.SQLDT.AfterJan1 {
+    Input: p: Address
+    Output: Integer
+    Body: {
+        j = SQLDT.Copy(p)
+        WRMEM_64(j, 64, 0)
+        WRMEM_64(j, 16, 1)
+        WRMEM_64(j, 24, 1)
+        SQLDT.JD(j)
+        ReturnValue(Divide(Add(Subtract(RDMEM_64(p, 0), RDMEM_64(j, 0)), 43200000), 86400000))
+    }
+}
+
+Function.SQLDT.AfterMon {
+    Input: p: Address
+    Output: Integer
+    Body: { ReturnValue(Modulo(Divide(Add(RDMEM_64(p, 0), 43200000), 86400000), 7)) }
+}
+
+Function.SQLDT.AfterSun {
+    Input: p: Address
+    Output: Integer
+    Body: { ReturnValue(Modulo(Divide(Add(RDMEM_64(p, 0), 129600000), 86400000), 7)) }
+}
+
+// The Thursday of x's ISO week, YMD computed.
+Function.SQLDT.Thu {
+    Input: x: Address
+    Output: Address
+    Body: {
+        y = SQLDT.Copy(x)
+        WRMEM_64(y, 0, Add(RDMEM_64(y, 0), Multiply(Subtract(3, SQLDT.AfterMon(x)), 86400000)))
+        WRMEM_64(y, 72, 0)
+        SQLDT.YMD(y)
+        ReturnValue(y)
+    }
+}
+
+// strftime conversions. 1 ok, 0 for an unknown conversion.
+Function.SQLDT.Conv {
+    Input: cf: Integer
+    Input: x: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(cf, 100) ThenBlock: { SQLDT.PutInt(RDMEM_64(x, 24), 2, 1) ReturnValue(1) }
+        IfCondition EqualTo(cf, 101) ThenBlock: { SQLDT.PutInt(RDMEM_64(x, 24), 2, 0) ReturnValue(1) }
+        IfCondition EqualTo(cf, 102) ThenBlock: {
+            s = RDMEM_64(x, 56)
+            IfCondition EqualTo(Float_Gt(s, 4633640925873330717), 1) ThenBlock: { s = 4633640925873330717 }
+            SQLDT.PutReal("%06.3f", s)
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 70) ThenBlock: {
+            SQLDT.PutInt(RDMEM_64(x, 8), 4, 1)
+            SQLFN.SBChar(45)
+            SQLDT.Put2(RDMEM_64(x, 16))
+            SQLFN.SBChar(45)
+            SQLDT.Put2(RDMEM_64(x, 24))
+            ReturnValue(1)
+        }
+        IfCondition Or(EqualTo(cf, 71), EqualTo(cf, 103)) ThenBlock: {
+            y = SQLDT.Thu(x)
+            IfCondition EqualTo(cf, 103) ThenBlock: { SQLDT.Put2(Modulo(RDMEM_64(y, 8), 100)) } ElseBlock: { SQLDT.PutInt(RDMEM_64(y, 8), 4, 1) }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 72) ThenBlock: { SQLDT.PutInt(RDMEM_64(x, 32), 2, 1) ReturnValue(1) }
+        IfCondition EqualTo(cf, 107) ThenBlock: { SQLDT.PutInt(RDMEM_64(x, 32), 2, 0) ReturnValue(1) }
+        IfCondition Or(EqualTo(cf, 73), EqualTo(cf, 108)) ThenBlock: {
+            h = RDMEM_64(x, 32)
+            IfCondition GreaterThan(h, 12) ThenBlock: { h = Subtract(h, 12) }
+            IfCondition EqualTo(h, 0) ThenBlock: { h = 12 }
+            IfCondition EqualTo(cf, 73) ThenBlock: { SQLDT.PutInt(h, 2, 1) } ElseBlock: { SQLDT.PutInt(h, 2, 0) }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 106) ThenBlock: { SQLDT.PutInt(Add(SQLDT.AfterJan1(x), 1), 3, 1) ReturnValue(1) }
+        IfCondition EqualTo(cf, 74) ThenBlock: {
+            SQLDT.PutReal("%.16g", Float_Div(Float_FromInt(RDMEM_64(x, 0)), 4725570615333879808))
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 109) ThenBlock: { SQLDT.Put2(RDMEM_64(x, 16)) ReturnValue(1) }
+        IfCondition EqualTo(cf, 77) ThenBlock: { SQLDT.Put2(RDMEM_64(x, 40)) ReturnValue(1) }
+        IfCondition Or(EqualTo(cf, 112), EqualTo(cf, 80)) ThenBlock: {
+            IfCondition GreaterEqual(RDMEM_64(x, 32), 12) ThenBlock: {
+                IfCondition EqualTo(cf, 112) ThenBlock: { SQLFN.SBAdd("PM", 2) } ElseBlock: { SQLFN.SBAdd("pm", 2) }
+            } ElseBlock: {
+                IfCondition EqualTo(cf, 112) ThenBlock: { SQLFN.SBAdd("AM", 2) } ElseBlock: { SQLFN.SBAdd("am", 2) }
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 82) ThenBlock: {
+            SQLDT.Put2(RDMEM_64(x, 32))
+            SQLFN.SBChar(58)
+            SQLDT.Put2(RDMEM_64(x, 40))
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 115) ThenBlock: {
+            IfCondition NotEqual(RDMEM_64(x, 112), 0) ThenBlock: {
+                SQLDT.PutReal("%.3f", Float_Div(Float_FromInt(Subtract(RDMEM_64(x, 0), 210866760000000)), 4652007308841189376))
+            } ElseBlock: {
+                SQLDT.PutInt(Subtract(Divide(RDMEM_64(x, 0), 1000), 210866760000), 0, 1)
+            }
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 83) ThenBlock: { SQLDT.Put2(Float_ToInt(RDMEM_64(x, 56))) ReturnValue(1) }
+        IfCondition EqualTo(cf, 84) ThenBlock: {
+            SQLDT.Put2(RDMEM_64(x, 32))
+            SQLFN.SBChar(58)
+            SQLDT.Put2(RDMEM_64(x, 40))
+            SQLFN.SBChar(58)
+            SQLDT.Put2(Float_ToInt(RDMEM_64(x, 56)))
+            ReturnValue(1)
+        }
+        IfCondition Or(EqualTo(cf, 117), EqualTo(cf, 119)) ThenBlock: {
+            ch = Add(SQLDT.AfterSun(x), 48)
+            IfCondition And(EqualTo(ch, 48), EqualTo(cf, 117)) ThenBlock: { ch = 55 }
+            SQLFN.SBChar(ch)
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 85) ThenBlock: {
+            SQLDT.Put2(Divide(Add(Subtract(SQLDT.AfterJan1(x), SQLDT.AfterSun(x)), 7), 7))
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 86) ThenBlock: {
+            y2 = SQLDT.Thu(x)
+            SQLDT.Put2(Add(Divide(SQLDT.AfterJan1(y2), 7), 1))
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 87) ThenBlock: {
+            SQLDT.Put2(Divide(Add(Subtract(SQLDT.AfterJan1(x), SQLDT.AfterMon(x)), 7), 7))
+            ReturnValue(1)
+        }
+        IfCondition EqualTo(cf, 89) ThenBlock: { SQLDT.PutInt(RDMEM_64(x, 8), 4, 1) ReturnValue(1) }
+        IfCondition EqualTo(cf, 37) ThenBlock: { SQLFN.SBChar(37) ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+Function.SQLDT.Strftime {
+    Input: a: Address
+    Input: argc: Integer
+    Output: Address
+    Body: {
+        IfCondition EqualTo(argc, 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        fmt = SQLDT.Z(RDMEM_64(a, 0))
+        IfCondition EqualTo(fmt, 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        x = SQLDT.New()
+        IfCondition NotEqual(SQLDT.IsDate(Add(a, 8), Subtract(argc, 1), x), 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        SQLDT.JD(x)
+        SQLDT.YMDHMS(x)
+        SQLFN.SBNew(Add(StringLength(fmt), 16))
+        i = 0
+        WhileLoop NotEqual(SQLDT.At(fmt, i), 0) {
+            c = SQLDT.At(fmt, i)
+            IfCondition NotEqual(c, 37) ThenBlock: {
+                SQLFN.SBChar(c)
+                i = Add(i, 1)
+            } ElseBlock: {
+                IfCondition EqualTo(SQLDT.Conv(SQLDT.At(fmt, Add(i, 1)), x), 0) ThenBlock: { ReturnValue(SQL.Null()) }
+                i = Add(i, 2)
+            }
+        }
+        ReturnValue(SQLFN.SBText())
+    }
+}
+
+Function.SQLDT.Timediff {
+    Input: a: Address
+    Output: Address
+    Body: {
+        d1 = SQLDT.New()
+        d2 = SQLDT.New()
+        IfCondition NotEqual(SQLDT.IsDate(a, 1, d1), 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        IfCondition NotEqual(SQLDT.IsDate(Add(a, 8), 1, d2), 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        SQLDT.YMDHMS(d1)
+        SQLDT.YMDHMS(d2)
+        sign = 43
+        IfCondition GreaterEqual(RDMEM_64(d1, 0), RDMEM_64(d2, 0)) ThenBlock: {
+            Y = Subtract(RDMEM_64(d1, 8), RDMEM_64(d2, 8))
+            IfCondition NotEqual(Y, 0) ThenBlock: {
+                WRMEM_64(d2, 8, RDMEM_64(d1, 8))
+                WRMEM_64(d2, 64, 0)
+                SQLDT.JD(d2)
+            }
+            M = Subtract(RDMEM_64(d1, 16), RDMEM_64(d2, 16))
+            IfCondition LessThan(M, 0) ThenBlock: {
+                Y = Subtract(Y, 1)
+                M = Add(M, 12)
+            }
+            IfCondition NotEqual(M, 0) ThenBlock: {
+                WRMEM_64(d2, 16, RDMEM_64(d1, 16))
+                WRMEM_64(d2, 64, 0)
+                SQLDT.JD(d2)
+            }
+            WhileLoop LessThan(RDMEM_64(d1, 0), RDMEM_64(d2, 0)) {
+                M = Subtract(M, 1)
+                IfCondition LessThan(M, 0) ThenBlock: {
+                    M = 11
+                    Y = Subtract(Y, 1)
+                }
+                WRMEM_64(d2, 16, Subtract(RDMEM_64(d2, 16), 1))
+                IfCondition LessThan(RDMEM_64(d2, 16), 1) ThenBlock: {
+                    WRMEM_64(d2, 16, 12)
+                    WRMEM_64(d2, 8, Subtract(RDMEM_64(d2, 8), 1))
+                }
+                WRMEM_64(d2, 64, 0)
+                SQLDT.JD(d2)
+            }
+            WRMEM_64(d1, 0, Add(Subtract(RDMEM_64(d1, 0), RDMEM_64(d2, 0)), 148699540800000))
+        } ElseBlock: {
+            sign = 45
+            Y = Subtract(RDMEM_64(d2, 8), RDMEM_64(d1, 8))
+            IfCondition NotEqual(Y, 0) ThenBlock: {
+                WRMEM_64(d2, 8, RDMEM_64(d1, 8))
+                WRMEM_64(d2, 64, 0)
+                SQLDT.JD(d2)
+            }
+            M = Subtract(RDMEM_64(d2, 16), RDMEM_64(d1, 16))
+            IfCondition LessThan(M, 0) ThenBlock: {
+                Y = Subtract(Y, 1)
+                M = Add(M, 12)
+            }
+            IfCondition NotEqual(M, 0) ThenBlock: {
+                WRMEM_64(d2, 16, RDMEM_64(d1, 16))
+                WRMEM_64(d2, 64, 0)
+                SQLDT.JD(d2)
+            }
+            WhileLoop GreaterThan(RDMEM_64(d1, 0), RDMEM_64(d2, 0)) {
+                M = Subtract(M, 1)
+                IfCondition LessThan(M, 0) ThenBlock: {
+                    M = 11
+                    Y = Subtract(Y, 1)
+                }
+                WRMEM_64(d2, 16, Add(RDMEM_64(d2, 16), 1))
+                IfCondition GreaterThan(RDMEM_64(d2, 16), 12) ThenBlock: {
+                    WRMEM_64(d2, 16, 1)
+                    WRMEM_64(d2, 8, Add(RDMEM_64(d2, 8), 1))
+                }
+                WRMEM_64(d2, 64, 0)
+                SQLDT.JD(d2)
+            }
+            WRMEM_64(d1, 0, Add(Subtract(RDMEM_64(d2, 0), RDMEM_64(d1, 0)), 148699540800000))
+        }
+        SQLDT.Clear(d1)
+        SQLDT.YMDHMS(d1)
+        SQLFN.SBNew(32)
+        SQLFN.SBChar(sign)
+        SQLDT.PutInt(Y, 4, 1)
+        SQLFN.SBChar(45)
+        SQLDT.Put2(M)
+        SQLFN.SBChar(45)
+        SQLDT.Put2(Subtract(RDMEM_64(d1, 24), 1))
+        SQLFN.SBChar(32)
+        SQLDT.Put2(RDMEM_64(d1, 32))
+        SQLFN.SBChar(58)
+        SQLDT.Put2(RDMEM_64(d1, 40))
+        SQLFN.SBChar(58)
+        SQLDT.PutReal("%06.3f", RDMEM_64(d1, 56))
+        ReturnValue(SQLFN.SBText())
+    }
+}
+
+// 1 when nm is a date/time function.
+Function.SQLDT.Is {
+    Input: nm: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQL.EqStr(nm, "date"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "time"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "datetime"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "julianday"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "unixepoch"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "strftime"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "timediff"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "current_date"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "current_time"), 1) ThenBlock: { ReturnValue(1) }
+        IfCondition EqualTo(SQL.EqStr(nm, "current_timestamp"), 1) ThenBlock: { ReturnValue(1) }
+        ReturnValue(0)
+    }
+}
+
+// Dispatch a date/time function over evaluated args.
+Function.SQLDT.Call {
+    Input: nm: Address
+    Input: a: Address
+    Input: argc: Integer
+    Output: Address
+    Body: {
+        IfCondition EqualTo(SQL.EqStr(nm, "strftime"), 1) ThenBlock: { ReturnValue(SQLDT.Strftime(a, argc)) }
+        IfCondition EqualTo(SQL.EqStr(nm, "timediff"), 1) ThenBlock: {
+            IfCondition NotEqual(argc, 2) ThenBlock: { ReturnValue(SQLFN.Bad(nm)) }
+            ReturnValue(SQLDT.Timediff(a))
+        }
+        kind = 0
+        IfCondition EqualTo(SQL.EqStr(nm, "current_date"), 1) ThenBlock: { kind = 1 }
+        IfCondition EqualTo(SQL.EqStr(nm, "current_time"), 1) ThenBlock: { kind = 2 }
+        IfCondition EqualTo(SQL.EqStr(nm, "current_timestamp"), 1) ThenBlock: { kind = 3 }
+        IfCondition NotEqual(kind, 0) ThenBlock: {
+            IfCondition NotEqual(argc, 0) ThenBlock: { ReturnValue(SQLFN.Bad(nm)) }
+        }
+        IfCondition EqualTo(SQL.EqStr(nm, "date"), 1) ThenBlock: { kind = 1 }
+        IfCondition EqualTo(SQL.EqStr(nm, "time"), 1) ThenBlock: { kind = 2 }
+        IfCondition EqualTo(SQL.EqStr(nm, "datetime"), 1) ThenBlock: { kind = 3 }
+        x = SQLDT.New()
+        IfCondition NotEqual(SQLDT.IsDate(a, argc, x), 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        IfCondition EqualTo(SQL.EqStr(nm, "julianday"), 1) ThenBlock: {
+            SQLDT.JD(x)
+            ReturnValue(SQL.Real(Float_Div(Float_FromInt(RDMEM_64(x, 0)), 4725570615333879808)))
+        }
+        IfCondition EqualTo(SQL.EqStr(nm, "unixepoch"), 1) ThenBlock: {
+            SQLDT.JD(x)
+            IfCondition NotEqual(RDMEM_64(x, 112), 0) ThenBlock: {
+                ReturnValue(SQL.Real(Float_Div(Float_FromInt(Subtract(RDMEM_64(x, 0), 210866760000000)), 4652007308841189376)))
+            }
+            ReturnValue(SQL.Int(Subtract(Divide(RDMEM_64(x, 0), 1000), 210866760000)))
+        }
+        SQLFN.SBNew(32)
+        IfCondition EqualTo(kind, 1) ThenBlock: {
+            SQLDT.YMD(x)
+            SQLDT.PutDate(x)
+        }
+        IfCondition EqualTo(kind, 2) ThenBlock: {
+            SQLDT.HMS(x)
+            SQLDT.PutTime(x)
+        }
+        IfCondition EqualTo(kind, 3) ThenBlock: {
+            SQLDT.YMDHMS(x)
+            SQLDT.PutDate(x)
+            SQLFN.SBChar(32)
+            SQLDT.PutTime(x)
+        }
+        ReturnValue(SQLFN.SBText())
+    }
+}

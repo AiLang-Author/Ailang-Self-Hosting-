@@ -789,3 +789,94 @@ Performance on tmpfs is unchanged by the journal and locks: 3,000 autocommit ins
 
 sqllogictest gate on the final Round 9 build (4 workers, 631 s): 622 files,
 5,939,879 tests, 0 errors, 1,480,844 skipped; neg.test reports its 2 planted errors.
+
+## Round 10 (Claude, 2026-11-27): date/time, the four open items, joins
+
+**Added**
+- Date/time functions (Library.SQLDate): date, time, datetime, julianday,
+  unixepoch, strftime, timediff, and the current_* keywords. This is a port of
+  sqlite 3.46's date.c, matched by probing 3.46.1, including:
+  - its computeJD and computeYMD formulas;
+  - no "end of" modifier; weekday N must be 0–6;
+  - "now" is read once per statement;
+  - Z sets UTC but +00:00 does not.
+  Localtime and utc read $TZ or /etc/localtime: TZif v1/v2 transitions plus the
+  POSIX footer rule, following glibc. An unusable zone falls back to UTC.
+- NATURAL and USING joins, including after a comma, in LEFT joins, chained, with a
+  parenthesized right side, and with views or subqueries on either side.
+  - USING (x) or NATURAL becomes ON left.x = right.x. Left is the leftmost earlier
+    FROM item with x; right is the first item on the right side with x.
+  - Each FROM item's frames carry a hidden per-item qualifier (frame slot +24), so
+    `t1 NATURAL JOIN t1` works.
+  - The right item lists its USING columns (frame slot +64). A bare name and an
+    unqualified * skip them; `t.*` keeps them (3.46 behavior).
+  - Errors match sqlite: column not present in both tables; NATURAL with ON or
+    USING.
+  - The comma is now part of the same left-associative join loop.
+
+**The four open items**
+- sin/cos/tan above 2^63: fdlibm kernels plus Payne–Hanek reduction
+  (Library.SQLTrig). The 2/π table is generated from π computed with Machin's
+  formula. Results are 97% bit-exact with glibc and within 1 ulp at every
+  magnitude.
+- Values over the 32 MB arena: allocations spill into mmapped overflow chunks.
+  The chunks are freed on reset, and per-row filter temps are released. zeroblob(1e9)
+  works, 1e9+1 gives "string or blob too big", a 60 MB row stores, and filter
+  memory stays flat.
+- A TEMP object shadowing a main one: the main object moves to the hidden name
+  `\x01`+name (catalog key, table record, its index and trigger records). The name
+  is unmangled in sqlite_master rows, schema records and root lookups. `main.x`
+  maps to the hidden name. The set of TEMP names is part of the transaction
+  snapshot.
+- Range and IN lookups: each column keeps a sorted copy of its values, and rows
+  written since are pending. The probe is converted once by sqlite's affinity
+  rules. All range terms on a column intersect; IN is a union of equality probes.
+  A list over 3/4 of the table is skipped. 100k-row range benchmark: 193 s →
+  0.77 s (sqlite3 without an index: 8.9 s).
+
+**Semantic fixes found along the way**
+- Comparison affinity is now sqlite3CompareAffinity. A typeless column has BLOB
+  affinity and converts nothing. x IN (list) uses only the left side's affinity.
+- CAST AS INTEGER/REAL/NUMERIC follow Atoi, AtoF and Numerify. Blobs read as text
+  in arithmetic and CAST. Text comparison is byte-length exact. length() stops at
+  the first NUL. || keeps NUL bytes.
+- View and subquery columns carry their source affinity and collation (frame
+  slots +56 and +72). Before, a view over a NOCASE column compared as BINARY.
+  The rowid pseudo-column is INTEGER.
+- Compound (UNION etc.) views and subqueries:
+  - Columns come from the leftmost select. Before, their prototype frame had no
+    columns, which broke NULL-padding in LEFT JOINs and USING.
+  - Collation comes from the leftmost select.
+  - Affinity is the leftmost select's, dropping to BLOB when a later arm can yield
+    the other class, as in 3.46.
+- LEFT JOIN: a WHERE term on the right table was pushed below the join, which
+  filtered rows before NULL-extension and then dropped the term. So
+  `LEFT JOIN t2 … WHERE t2.x IS NULL` and `WHERE t2.x = v` were wrong. Now only
+  the item's own ON terms filter early. LEFT items also use the hash probe for an
+  equality ON term (50k × 20k anti-join: 0.58 s, previously a wrong count).
+- Ambiguous column names are checked up front for the select list and WHERE.
+  Before, an empty result or a pushed-down term hid the error.
+
+**Checked (final build, both compilers)**
+- sqllogictest: 622 files, 5,939,879 tests, 0 errors, 1,480,844 skipped
+  (678 s and 775 s).
+- jnz.py (joins): 60 seeds × 25 queries, all clean (seeds 500–529 and 600–629).
+  Before the last collation fix, about 80 earlier seeds were clean except seed 139,
+  which is now fixed.
+- fuzz.py comparison: seeds 61000–62300 (2,700 runs) all ok except seed 62044,
+  the GROUP BY NOCASE representative case below. It predates this round.
+- shadow.py, cmpz.py, rngz.py, dtz.py: 0 bad. These ran on the build before the
+  view-collation fix.
+- Speed: USING and NATURAL take the same time as the equivalent ON (0.70 s,
+  50k × 20k, 49,990 rows).
+
+**Still open**
+- An ambiguous name used only in ORDER BY with an empty result is not reported.
+- sqlite pushes WHERE terms into the arms of a compound subquery, so each arm
+  compares with its own affinity. We use the compound column's affinity. This
+  only differs when the leftmost arm is an expression.
+- GROUP BY on a NOCASE column can output a different-case representative ('b'
+  vs 'B'). The choice is unspecified in SQL; this predates the round.
+- RIGHT and FULL joins.
+- The whole database is decoded into memory on open.
+- Files over 1 GB. No `pragma` support. ORDER BY does not use the lookup.
