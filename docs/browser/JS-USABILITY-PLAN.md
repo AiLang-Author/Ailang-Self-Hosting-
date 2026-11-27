@@ -1,4 +1,4 @@
-> **ARCHIVED 2026-08-05.** Canonical: [`Docs/Browser/JS_ENGINE_MASTER.md`](./Docs/Browser/JS_ENGINE_MASTER.md)
+> **ARCHIVED 2026-08-05.** Current map: [`JSVM.md`](./JSVM.md). `JS_ENGINE_MASTER.md` is removed.
 
 # Browser JS Engine — Usability Plan
 

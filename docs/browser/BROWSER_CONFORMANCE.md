@@ -1,19 +1,9 @@
 # Browser JS Conformance — Scoreboard
 
-> **Canonical doc:** [`Docs/Browser/JS_ENGINE_MASTER.md`](./Docs/Browser/JS_ENGINE_MASTER.md)  
-> Scores, roadmap, browser readiness, and resume checklist live there.
+> **JSVM:** [`JSVM.md`](./JSVM.md). **Browser paths:** [`BROWSER.md`](./BROWSER.md).  
+> August 2026 scores in this file were removed. They contradicted the November JSON files.
 
-**Updated:** 2026-08-05 · **Tip:** M128e7e1 (`9f4e6c52`)
-
-| Track | Score | Artifact |
-|-------|------:|----------|
-| **Full test262** | **34,218 / 49,723 (~69%)** | [`results/test262_full_m128e7e1_SUMMARY.md`](./results/test262_full_m128e7e1_SUMMARY.md) |
-| **Language** G2 primary | **~95.9%** pass/(pass+fail) | [`results/test262_lang_m128e7bt_SUMMARY.md`](./results/test262_lang_m128e7bt_SUMMARY.md) |
-| **Desert** (AB/DV/TA/TAC) | **2,090 / 2,931 (71.6%)** | [`results/test262_desert_e7e1_SUMMARY.md`](./results/test262_desert_e7e1_SUMMARY.md) |
-| Built-ins overall | ~47% | full e7e1 dump |
-
-**Hard goal (long horizon):** high full-suite compliance + usable browser shell.  
-**Near-term:** B-core polish; Temporal / full 95% deferred (see master doc).
+**Recorded full suite (not re-run here):** 38017 / 49723 (76.5%) in `results/test262_full_2026-11-15_reg70s.json`. JS sources are newer than that file. See `JSVM.md`.
 
 ```bash
 python3 tools/test262_runner.py --full -j 8 --timeout 12
