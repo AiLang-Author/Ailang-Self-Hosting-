@@ -954,8 +954,7 @@ in one process.
 **Still open (performance)**
 - A table queried in any way other than a rowid equality is decoded in full
   on first use: about 1.25 µs per row.
-- Seeking through sqlite's on-disk index b-trees needs record comparison with
-  affinity and collation. That is the next step toward full cursors.
+- Index b-tree seeks: done in Round 10e.
 - Every row allocates a frame. Column resolution is now cached per statement
   (Round 10d).
 - Full-scan aggregates are about 6–10× slower than sqlite. Index point
@@ -1051,4 +1050,59 @@ length-prefixed concatenation).
 - ccz.py (new): 31 targeted cases. Self-joins, USING / NATURAL, correlated
   subqueries reusing names, views, compounds, ambiguity, and triggers whose
   NEW/OLD names match columns.
+
+## Round 10e (Claude, 2026-11-27): index b-tree seeks, UNIQUE index at open
+
+**Index seeks.** This applies to a table not decoded yet (lazy open) that has
+a local predicate on the first column of an index in the file:
+`col = v`, `col IN (...)`, `<`, `<=`, `>`, `>=` or BETWEEN. `SQL.IdxSeekFrames`
+walks that index b-tree (`SQLF.IdxWalk`, page types 2 and 10) for the rowids
+whose first field is in range, then fetches each row with `SQLF.Seek`.
+- Usable indexes (`SQL.IdxFor`): ascending in that column, under the
+  column's own collation, with a known root.
+- Probes are converted with SQLIX.AffOk / SQLIX.Conv, exactly as the
+  in-memory range lookups do. Keys are compared with SQL.CmpColl. A NULL key
+  is outside every range.
+- Index cells use the index local-payload rule (`SQLF.IdxPay`) and follow
+  overflow chains. The rowid is the record's last field.
+- Candidates are sorted by rowid (scan order). The locals still filter the
+  rows.
+- Past 1024 index entries, or once 4096 rows have been sought since open, the
+  table is decoded instead. A rowid seek and an index seek share that budget.
+
+200k-row file, whole process including open:
+
+| Query | Time |
+|---|---|
+| `b = v`, `b IN (...)`, BETWEEN, `<` / `>` ranges, text keys | about 0.035 s each (decoding the table: about 0.4 s) |
+| A range matching too many rows | decodes, as before |
+
+**UNIQUE index at open.** `SQL.DupKey` compared every pair of rows, O(n²).
+It ran for every CREATE UNIQUE INDEX replayed while opening a file, so
+opening a 10k-row table with one unique index took 9 s (200k rows: about an
+hour). It also decoded the table, defeating lazy open.
+- It is now skipped while a file is read (sqlite3 enforced the index when it
+  wrote the file).
+- Otherwise it is one hash pass over collation keys. NULLs never conflict.
+  1 and 1.0 conflict. Under NOCASE, 'a' and 'A' conflict.
+- Opening the 200k-row file with a unique index: 0.037 s.
+
+**Checked (both compilers)**
+- sqllogictest: 0 errors.
+- idxz.py (new): 101 seeds clean. It covers columns of every affinity,
+  BINARY / NOCASE / RTRIM, DESC / multi-column / collation-mismatch indexes,
+  mixed-type probes, and cold tables. In 3000-row seeds about a quarter of
+  the queries are answered by index seeks.
+- fuzz.py seeds 68000–68400: 800 ok.
+- jnz, lazyz, sortz, ccz: clean.
+- cmpz, rngz, shadow, dfz, dfz2, fnz: clean.
+- temptest, walt, k32, conc, rdr, walconc fresh, kill: clean.
+- DupKey: 8 duplicate / NULL / collation / type cases match sqlite3.
+
+**Still open**
+- Partial indexes (`CREATE INDEX ... WHERE`): a file that has one cannot be
+  opened (syntax error). Writes would also need to keep such an index to its
+  rows.
+- Seeks need the first index column. DESC indexes and collation-mismatched
+  indexes are not used.
 

@@ -379,6 +379,240 @@ Function.SQLF.Seek {
     }
 }
 
+// ------------------------------------------------ index b-tree range walk
+// Collect the rowids of index entries whose first field lies in a range,
+// walking an index b-tree (pages 2 interior / 10 leaf) in key order.
+// Bounds: SQLF.ilo / SQLF.ihi (values, 0 for none), SQLF.ilox / SQLF.ihix
+// (1 inclusive), compared under collation SQLF.icoll; a NULL first field is
+// outside every range (no comparison with NULL is true). Rowids go to
+// SQLF.iout; past SQLF.icap entries the walk gives up (SQLF.iover = 1).
+
+// Payload of an index cell (index local size, then the overflow chain) into
+// a fresh SQLF.pay. 1 ok.
+Function.SQLF.IdxPay {
+    Input: page: Address
+    Input: at: Integer
+    Input: psz: Integer
+    Output: Integer
+    Body: {
+        loc = SQLF.IdxLocal(psz)
+        IfCondition GreaterThan(loc, psz) ThenBlock: { loc = psz }
+        buf = Allocate(Add(psz, 1))
+        WRMEM_8(buf, psz, 0)
+        IfCondition GreaterThan(loc, 0) ThenBlock: { MemoryCopy(buf, Add(page, at), loc) }
+        IfCondition LessThan(loc, psz) ThenBlock: {
+            ov = SQLF.Be32(page, Add(at, loc))
+            off = loc
+            guard = 0
+            WhileLoop And(NotEqual(ov, 0), LessThan(off, psz)) {
+                IfCondition Or(GreaterThan(ov, SQLF.npages), GreaterThan(guard, 100000)) ThenBlock: {
+                    Deallocate(buf, Add(psz, 1))
+                    SQLF.err = 1
+                    ReturnValue(0)
+                }
+                pg = SQLF.Page(ov)
+                nxt = SQLF.Be32(pg, 0)
+                take = Subtract(SQLF.usable, 4)
+                left = Subtract(psz, off)
+                IfCondition LessThan(left, take) ThenBlock: { take = left }
+                MemoryCopy(Add(buf, off), Add(pg, 4), take)
+                off = Add(off, take)
+                ov = nxt
+                guard = Add(guard, 1)
+            }
+        }
+        SQLF.pay = buf
+        SQLF.paylen = psz
+        ReturnValue(1)
+    }
+}
+
+// Value of a record field of serial type st at offset off (statement arena).
+Function.SQLF.FieldVal {
+    Input: pay: Address
+    Input: off: Integer
+    Input: st: Integer
+    Output: Address
+    Body: {
+        IfCondition EqualTo(st, 0) ThenBlock: { ReturnValue(SQL.Null()) }
+        IfCondition EqualTo(st, 8) ThenBlock: { ReturnValue(SQL.Int(0)) }
+        IfCondition EqualTo(st, 9) ThenBlock: { ReturnValue(SQL.Int(1)) }
+        IfCondition LessEqual(st, 6) ThenBlock: { ReturnValue(SQL.Int(SQLF.BeGet(pay, off, SQLF.SerSize(st)))) }
+        IfCondition EqualTo(st, 7) ThenBlock: { ReturnValue(SQL.Real(SQLF.BeGet(pay, off, 8))) }
+        n = SQLF.SerSize(st)
+        b = SQL.Bump(Add(n, 1))
+        IfCondition GreaterThan(n, 0) ThenBlock: { MemoryCopy(b, Add(pay, off), n) }
+        WRMEM_8(b, n, 0)
+        IfCondition EqualTo(Modulo(st, 2), 1) ThenBlock: {
+            tv = SQL.VNew(SQLV.TEXT)
+            WRMEM_64(tv, 8, n)
+            WRMEM_64(tv, 16, b)
+            ReturnValue(tv)
+        }
+        ReturnValue(SQL.Blob(b, n))
+    }
+}
+
+// First field of the index record in SQLF.pay as SQLF.ikey, its rowid (the
+// last field) as SQLF.irid.
+Function.SQLF.IdxKey {
+    Body: {
+        pay = SQLF.pay
+        hs = SQLF.VarGet(pay, 0)
+        pos = SQLF.vnext
+        off = hs
+        first = 1
+        lst = 0
+        loff = hs
+        WhileLoop LessThan(pos, hs) {
+            st = SQLF.VarGet(pay, pos)
+            pos = SQLF.vnext
+            IfCondition EqualTo(first, 1) ThenBlock: {
+                SQLF.ikey = SQLF.FieldVal(pay, off, st)
+                first = 0
+            }
+            lst = st
+            loff = off
+            off = Add(off, SQLF.SerSize(st))
+        }
+        SQLF.irid = 0
+        IfCondition And(GreaterEqual(lst, 1), LessEqual(lst, 6)) ThenBlock: { SQLF.irid = SQLF.BeGet(pay, loff, SQLF.SerSize(lst)) }
+        IfCondition EqualTo(lst, 9) ThenBlock: { SQLF.irid = 1 }
+    }
+}
+
+// Where the key in SQLF.ikey lies: -1 below the range, 0 in it, 1 above.
+Function.SQLF.IdxWhere {
+    Output: Integer
+    Body: {
+        k = SQLF.ikey
+        IfCondition EqualTo(SQL.IsNull(k), 1) ThenBlock: { ReturnValue(-1) }
+        IfCondition NotEqual(SQLF.ilo, 0) ThenBlock: {
+            c = SQL.CmpColl(k, SQLF.ilo, SQLF.icoll)
+            IfCondition LessThan(c, 0) ThenBlock: { ReturnValue(-1) }
+            IfCondition And(EqualTo(c, 0), EqualTo(SQLF.ilox, 0)) ThenBlock: { ReturnValue(-1) }
+        }
+        IfCondition NotEqual(SQLF.ihi, 0) ThenBlock: {
+            c2 = SQL.CmpColl(k, SQLF.ihi, SQLF.icoll)
+            IfCondition GreaterThan(c2, 0) ThenBlock: { ReturnValue(1) }
+            IfCondition And(EqualTo(c2, 0), EqualTo(SQLF.ihix, 0)) ThenBlock: { ReturnValue(1) }
+        }
+        ReturnValue(0)
+    }
+}
+
+// Load cell c of an index page (interior when inner = 1) into SQLF.ikey /
+// SQLF.irid; the left child of an interior cell in SQLF.ileft. 1 ok.
+Function.SQLF.IdxCell {
+    Input: page: Address
+    Input: hdr: Integer
+    Input: inner: Integer
+    Input: c: Integer
+    Output: Integer
+    Body: {
+        ptrs = Add(hdr, 8)
+        IfCondition EqualTo(inner, 1) ThenBlock: { ptrs = Add(hdr, 12) }
+        at = SQLF.Be16(page, Add(ptrs, Multiply(2, c)))
+        IfCondition EqualTo(inner, 1) ThenBlock: {
+            SQLF.ileft = SQLF.Be32(page, at)
+            at = Add(at, 4)
+        }
+        psz = SQLF.VarGet(page, at)
+        p1 = SQLF.vnext
+        IfCondition EqualTo(SQLF.IdxPay(page, p1, psz), 0) ThenBlock: { ReturnValue(0) }
+        SQLF.IdxKey()
+        Deallocate(SQLF.pay, Add(SQLF.paylen, 1))
+        ReturnValue(1)
+    }
+}
+
+// First cell whose key is not below the range (binary search), or ncell.
+Function.SQLF.IdxLower {
+    Input: page: Address
+    Input: hdr: Integer
+    Input: inner: Integer
+    Input: ncell: Integer
+    Output: Integer
+    Body: {
+        lo = 0
+        hi = ncell
+        WhileLoop LessThan(lo, hi) {
+            md = Divide(Add(lo, hi), 2)
+            IfCondition EqualTo(SQLF.IdxCell(page, hdr, inner, md), 0) ThenBlock: { ReturnValue(-1) }
+            IfCondition LessThan(SQLF.IdxWhere(), 0) ThenBlock: { lo = Add(md, 1) } ElseBlock: { hi = md }
+        }
+        ReturnValue(lo)
+    }
+}
+
+Function.SQLF.IdxWalk {
+    Input: pn: Integer
+    Input: depth: Integer
+    Body: {
+        IfCondition Or(NotEqual(SQLF.istop, 0), NotEqual(SQLF.err, 0)) ThenBlock: { ReturnValue(0) }
+        IfCondition Or(GreaterThan(depth, 40), Or(LessEqual(pn, 0), GreaterThan(pn, SQLF.npages))) ThenBlock: {
+            SQLF.err = 1
+            ReturnValue(0)
+        }
+        page = SQLF.Page(pn)
+        hdr = 0
+        IfCondition EqualTo(pn, 1) ThenBlock: { hdr = 100 }
+        flag = RDMEM_8(page, hdr)
+        ncell = SQLF.Be16(page, Add(hdr, 3))
+        IfCondition EqualTo(flag, 10) ThenBlock: {
+            c = SQLF.IdxLower(page, hdr, 0, ncell)
+            IfCondition LessThan(c, 0) ThenBlock: { ReturnValue(0) }
+            WhileLoop LessThan(c, ncell) {
+                IfCondition EqualTo(SQLF.IdxCell(page, hdr, 0, c), 0) ThenBlock: { ReturnValue(0) }
+                w = SQLF.IdxWhere()
+                IfCondition GreaterThan(w, 0) ThenBlock: {
+                    SQLF.istop = 1
+                    ReturnValue(0)
+                }
+                IfCondition EqualTo(w, 0) ThenBlock: { SQLF.IdxTake(SQLF.irid) }
+                IfCondition NotEqual(SQLF.istop, 0) ThenBlock: { ReturnValue(0) }
+                c = Add(c, 1)
+            }
+            ReturnValue(0)
+        }
+        IfCondition NotEqual(flag, 2) ThenBlock: {
+            SQLF.err = 1
+            ReturnValue(0)
+        }
+        right = SQLF.Be32(page, Add(hdr, 8))
+        c2 = SQLF.IdxLower(page, hdr, 1, ncell)
+        IfCondition LessThan(c2, 0) ThenBlock: { ReturnValue(0) }
+        WhileLoop LessThan(c2, ncell) {
+            IfCondition EqualTo(SQLF.IdxCell(page, hdr, 1, c2), 0) ThenBlock: { ReturnValue(0) }
+            left = SQLF.ileft
+            w2 = SQLF.IdxWhere()
+            k2 = SQLF.irid
+            SQLF.IdxWalk(left, Add(depth, 1))
+            IfCondition Or(NotEqual(SQLF.istop, 0), NotEqual(SQLF.err, 0)) ThenBlock: { ReturnValue(0) }
+            IfCondition GreaterThan(w2, 0) ThenBlock: {
+                SQLF.istop = 1
+                ReturnValue(0)
+            }
+            IfCondition EqualTo(w2, 0) ThenBlock: { SQLF.IdxTake(k2) }
+            IfCondition NotEqual(SQLF.istop, 0) ThenBlock: { ReturnValue(0) }
+            c2 = Add(c2, 1)
+        }
+        SQLF.IdxWalk(right, Add(depth, 1))
+    }
+}
+
+Function.SQLF.IdxTake {
+    Input: rid: Integer
+    Body: {
+        IfCondition GreaterEqual(Array.Size(SQLF.iout), SQLF.icap) ThenBlock: {
+            SQLF.iover = 1
+            SQLF.istop = 1
+            ReturnValue(0)
+        }
+        Array.Push(SQLF.iout, rid)
+    }
+}
+
 Function.SQLF.WalkPage {
     Input: pageno: Integer
     Body: {

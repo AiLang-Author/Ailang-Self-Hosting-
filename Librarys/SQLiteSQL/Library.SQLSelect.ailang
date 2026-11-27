@@ -915,16 +915,16 @@ Function.SQL.SeekPred {
 }
 
 // Frames for a table not decoded yet whose locals pin one rowid: one b-tree
-// descent instead of decoding the table. 0 when no local does (or after 256
-// seeks since open: a table queried that often is decoded instead, which
-// also bounds the memory the sought rows keep).
+// descent instead of decoding the table. 0 when no local does (or once 4096
+// rows have been sought since open: tables queried that much are decoded
+// instead, which also bounds the memory the sought rows keep).
 Function.SQL.SeekFrames {
     Input: node: Address
     Input: tbl: Address
     Input: locals: Address
     Output: Address
     Body: {
-        IfCondition GreaterEqual(SQLS.nseek, 256) ThenBlock: { ReturnValue(0) }
+        IfCondition GreaterEqual(SQLS.nseek, 4096) ThenBlock: { ReturnValue(0) }
         fr = SQL.Proto(node)
         IfCondition EqualTo(fr, 0) ThenBlock: { ReturnValue(0) }
         saved = SQLS.scope
@@ -967,6 +967,252 @@ Function.SQL.SeekFrames {
     }
 }
 
+// Root page of an index of tbl usable to look up column c in the file: c is
+// its first column, ascending, under c's own collation; 0 when there is none.
+Function.SQL.IdxFor {
+    Input: tbl: Address
+    Input: c: Integer
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(SQL.TabIpk(tbl), c) ThenBlock: { ReturnValue(0) }
+        cc = SQL.ColColl(SQL.ColAt(tbl, c))
+        ix = SQLD.Indexes(tbl)
+        i = 0
+        WhileLoop LessThan(i, Array.Size(ix)) {
+            rec = Array.Get(ix, i)
+            key = RDMEM_64(rec)
+            IfCondition GreaterThan(Array.Size(key), 0) ThenBlock: {
+                IfCondition EqualTo(Array.Get(key, 0), c) ThenBlock: {
+                    ok = 1
+                    ds = RDMEM_64(rec, 8)
+                    IfCondition NotEqual(ds, 0) ThenBlock: {
+                        IfCondition NotEqual(Array.Get(ds, 0), 0) ThenBlock: { ok = 0 }
+                    }
+                    ic = cc
+                    raw = RDMEM_64(rec, 16)
+                    IfCondition NotEqual(raw, 0) ThenBlock: {
+                        rv = Array.Get(raw, 0)
+                        IfCondition GreaterThan(rv, 0) ThenBlock: { ic = Subtract(rv, 1) }
+                    }
+                    IfCondition NotEqual(ic, cc) ThenBlock: { ok = 0 }
+                    IfCondition EqualTo(ok, 1) ThenBlock: {
+                        root = SQL.RootOf(RDMEM_64(rec, 24))
+                        IfCondition GreaterThan(root, 1) ThenBlock: {
+                            SQLF.icoll = cc
+                            ReturnValue(root)
+                        }
+                    }
+                }
+            }
+            i = Add(i, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// Walk index root for first-field range [lo, hi] (0 = open) into SQLF.iout.
+// 1 ok, 0 too many entries, -1 malformed.
+Function.SQL.IdxRange {
+    Input: root: Integer
+    Input: lo: Address
+    Input: lox: Integer
+    Input: hi: Address
+    Input: hix: Integer
+    Output: Integer
+    Body: {
+        SQLF.ilo = lo
+        SQLF.ilox = lox
+        SQLF.ihi = hi
+        SQLF.ihix = hix
+        SQLF.istop = 0
+        SQLF.iover = 0
+        sverr = SQLF.err
+        SQLF.err = 0
+        SQLF.IdxWalk(root, 0)
+        IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
+            SQLF.err = sverr
+            ReturnValue(-1)
+        }
+        SQLF.err = sverr
+        IfCondition EqualTo(SQLF.iover, 1) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+// Frames for a table not decoded yet through one of its indexes in the file:
+// a local "col = v", "col IN (...)", comparison or BETWEEN on the first
+// column of a usable index (SQL.IdxFor) walks that index for the rowids and
+// seeks each row. The locals still filter the rows (CachedRows), so only a
+// superset is needed; probes are converted as the in-memory range lookups
+// convert them (SQLIX.AffOk / SQLIX.Conv). 0 when no local fits, the walk
+// passes 1024 entries, or the seek budget is spent: the caller decodes.
+Function.SQL.IdxSeekFrames {
+    Input: node: Address
+    Input: tbl: Address
+    Input: locals: Address
+    Output: Address
+    Body: {
+        IfCondition GreaterEqual(SQLS.nseek, 4096) ThenBlock: { ReturnValue(0) }
+        fr = SQL.Proto(node)
+        IfCondition EqualTo(fr, 0) ThenBlock: { ReturnValue(0) }
+        saved = SQLS.scope
+        SQLS.scope = SQL.BindEmpty()
+        res = 0
+        i = 0
+        WhileLoop And(LessThan(i, Array.Size(locals)), EqualTo(res, 0)) {
+            res = SQL.IdxSeekPred(tbl, fr, Array.Get(locals, i))
+            i = Add(i, 1)
+        }
+        SQLS.scope = saved
+        IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(0) }
+        IfCondition LessEqual(res, 0) ThenBlock: {
+            IfCondition EqualTo(res, -2) ThenBlock: {
+                SQL.Fail("malformed")
+                ReturnValue(0)
+            }
+            ReturnValue(0)
+        }
+        frames = Array.Create(4)
+        // res 2: the predicate can match nothing
+        IfCondition EqualTo(res, 2) ThenBlock: { ReturnValue(frames) }
+        ids = SQLIX.SortIds(SQLF.iout)
+        IfCondition GreaterThan(Add(SQLS.nseek, Array.Size(ids)), 4096) ThenBlock: { ReturnValue(0) }
+        root = RDMEM_64(tbl, 88)
+        al = SQL.Visible(node)
+        names = SQL.TabNames(tbl)
+        svng = SQLS.nogen
+        SQLS.nogen = tbl
+        k = 0
+        WhileLoop LessThan(k, Array.Size(ids)) {
+            rid = Array.Get(ids, k)
+            sverr = SQLF.err
+            SQLF.err = 0
+            found = SQLF.Seek(root, rid)
+            IfCondition NotEqual(SQLF.err, 0) ThenBlock: {
+                SQLF.err = sverr
+                SQLS.nogen = svng
+                SQL.Fail("malformed")
+                ReturnValue(0)
+            }
+            SQLF.err = sverr
+            IfCondition EqualTo(found, 1) ThenBlock: {
+                pay = SQLF.pay
+                plen = SQLF.paylen
+                vals = SQL.DecodeRow(tbl, pay, plen, rid)
+                Deallocate(pay, Add(plen, 1))
+                frx = SQL.Frame(names, vals, al, al, tbl, rid)
+                SQL.Stamp(frx, node)
+                Array.Push(frames, frx)
+                SQLS.nseek = Add(SQLS.nseek, 1)
+            }
+            k = Add(k, 1)
+        }
+        SQLS.nogen = svng
+        ReturnValue(frames)
+    }
+}
+
+// One local for SQL.IdxSeekFrames: 1 with the candidate rowids in SQLF.iout,
+// 2 when it matches no row, 0 when it does not fit (or the walk overflowed),
+// -2 when the index is malformed.
+Function.SQL.IdxSeekPred {
+    Input: tbl: Address
+    Input: fr: Address
+    Input: pr: Address
+    Output: Integer
+    Body: {
+        k = SQL.Kind(pr)
+        SQLF.iout = Array.Create(16)
+        SQLF.icap = 1024
+        IfCondition EqualTo(k, SQLK.BIN) ThenBlock: {
+            op = SQL.Flags(pr)
+            IfCondition Not(Or(Or(EqualTo(op, SQLB.EQ), EqualTo(op, SQLB.LT)), Or(Or(EqualTo(op, SQLB.GT), EqualTo(op, SQLB.LE)), EqualTo(op, SQLB.GE)))) ThenBlock: { ReturnValue(0) }
+            ia = SQL.OwnCol(SQL.A(pr), fr)
+            ib = SQL.OwnCol(SQL.B(pr), fr)
+            col = -1
+            other = 0
+            IfCondition And(GreaterEqual(ia, 0), LessThan(ib, 0)) ThenBlock: {
+                col = ia
+                other = SQL.B(pr)
+            }
+            IfCondition And(GreaterEqual(ib, 0), LessThan(ia, 0)) ThenBlock: {
+                col = ib
+                other = SQL.A(pr)
+                IfCondition EqualTo(op, SQLB.LT) ThenBlock: { op = SQLB.GT } ElseBlock: {
+                    IfCondition EqualTo(op, SQLB.GT) ThenBlock: { op = SQLB.LT } ElseBlock: {
+                        IfCondition EqualTo(op, SQLB.LE) ThenBlock: { op = SQLB.GE } ElseBlock: {
+                            IfCondition EqualTo(op, SQLB.GE) ThenBlock: { op = SQLB.LE }
+                        }
+                    }
+                }
+            }
+            IfCondition LessThan(col, 0) ThenBlock: { ReturnValue(0) }
+            root = SQL.IdxFor(tbl, col)
+            IfCondition EqualTo(root, 0) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(SQL.Ready(other), 0) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(SQLIX.AffOk(tbl, col, other), 0) ThenBlock: { ReturnValue(0) }
+            v = SQLIX.EvalProbe(other)
+            IfCondition EqualTo(v, 0) ThenBlock: { ReturnValue(0) }
+            pv = SQLIX.Conv(tbl, col, v)
+            IfCondition EqualTo(SQL.IsNull(pv), 1) ThenBlock: { ReturnValue(2) }
+            r = 0
+            IfCondition EqualTo(op, SQLB.EQ) ThenBlock: { r = SQL.IdxRange(root, pv, 1, pv, 1) }
+            IfCondition EqualTo(op, SQLB.GT) ThenBlock: { r = SQL.IdxRange(root, pv, 0, 0, 0) }
+            IfCondition EqualTo(op, SQLB.GE) ThenBlock: { r = SQL.IdxRange(root, pv, 1, 0, 0) }
+            IfCondition EqualTo(op, SQLB.LT) ThenBlock: { r = SQL.IdxRange(root, 0, 0, pv, 0) }
+            IfCondition EqualTo(op, SQLB.LE) ThenBlock: { r = SQL.IdxRange(root, 0, 0, pv, 1) }
+            IfCondition EqualTo(r, -1) ThenBlock: { ReturnValue(-2) }
+            ReturnValue(r)
+        }
+        IfCondition EqualTo(k, SQLK.BETWEEN) ThenBlock: {
+            IfCondition NotEqual(SQL.Flags(pr), 0) ThenBlock: { ReturnValue(0) }
+            col3 = SQL.OwnCol(SQL.A(pr), fr)
+            IfCondition LessThan(col3, 0) ThenBlock: { ReturnValue(0) }
+            root3 = SQL.IdxFor(tbl, col3)
+            IfCondition EqualTo(root3, 0) ThenBlock: { ReturnValue(0) }
+            lo = SQL.B(pr)
+            hi = SQL.C(pr)
+            IfCondition Or(EqualTo(SQL.Ready(lo), 0), EqualTo(SQL.Ready(hi), 0)) ThenBlock: { ReturnValue(0) }
+            IfCondition Or(EqualTo(SQLIX.AffOk(tbl, col3, lo), 0), EqualTo(SQLIX.AffOk(tbl, col3, hi), 0)) ThenBlock: { ReturnValue(0) }
+            vl = SQLIX.EvalProbe(lo)
+            IfCondition EqualTo(vl, 0) ThenBlock: { ReturnValue(0) }
+            vh = SQLIX.EvalProbe(hi)
+            IfCondition EqualTo(vh, 0) ThenBlock: { ReturnValue(0) }
+            pl = SQLIX.Conv(tbl, col3, vl)
+            ph = SQLIX.Conv(tbl, col3, vh)
+            IfCondition Or(EqualTo(SQL.IsNull(pl), 1), EqualTo(SQL.IsNull(ph), 1)) ThenBlock: { ReturnValue(2) }
+            r3 = SQL.IdxRange(root3, pl, 1, ph, 1)
+            IfCondition EqualTo(r3, -1) ThenBlock: { ReturnValue(-2) }
+            ReturnValue(r3)
+        }
+        IfCondition EqualTo(k, SQLK.IN) ThenBlock: {
+            IfCondition NotEqual(SQL.Flags(pr), 0) ThenBlock: { ReturnValue(0) }
+            IfCondition EqualTo(SQL.C(pr), 1) ThenBlock: { ReturnValue(0) }
+            col2 = SQL.OwnCol(SQL.A(pr), fr)
+            IfCondition LessThan(col2, 0) ThenBlock: { ReturnValue(0) }
+            root2 = SQL.IdxFor(tbl, col2)
+            IfCondition EqualTo(root2, 0) ThenBlock: { ReturnValue(0) }
+            p = SQL.B(pr)
+            WhileLoop NotEqual(p, 0) {
+                e = SQL.A(p)
+                IfCondition EqualTo(SQL.Ready(e), 0) ThenBlock: { ReturnValue(0) }
+                IfCondition EqualTo(SQLIX.AffOk(tbl, col2, e), 0) ThenBlock: { ReturnValue(0) }
+                v2 = SQLIX.EvalProbe(e)
+                IfCondition EqualTo(v2, 0) ThenBlock: { ReturnValue(0) }
+                pv2 = SQLIX.Conv(tbl, col2, v2)
+                IfCondition EqualTo(SQL.IsNull(pv2), 0) ThenBlock: {
+                    r2 = SQL.IdxRange(root2, pv2, 1, pv2, 1)
+                    IfCondition EqualTo(r2, -1) ThenBlock: { ReturnValue(-2) }
+                    IfCondition EqualTo(r2, 0) ThenBlock: { ReturnValue(0) }
+                }
+                p = SQL.B(p)
+            }
+            ReturnValue(1)
+        }
+        ReturnValue(0)
+    }
+}
+
 Function.SQL.IxFrames {
     Input: node: Address
     Input: locals: Address
@@ -981,6 +1227,8 @@ Function.SQL.IxFrames {
         IfCondition NotEqual(RDMEM_64(tbl, 88), 0) ThenBlock: {
             sk = SQL.SeekFrames(node, tbl, locals)
             IfCondition NotEqual(sk, 0) ThenBlock: { ReturnValue(sk) }
+            sk2 = SQL.IdxSeekFrames(node, tbl, locals)
+            IfCondition NotEqual(sk2, 0) ThenBlock: { ReturnValue(sk2) }
         }
         IfCondition LessThan(SQL.NRows(tbl), 16) ThenBlock: { ReturnValue(0) }
         fr = SQL.Proto(node)
