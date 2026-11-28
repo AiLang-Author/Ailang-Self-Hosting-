@@ -10,7 +10,7 @@ Function.SQL.Item {
     Input: on: Address
     Output: Address
     Body: {
-        p = SQL.Bump(32)
+        p = SQL.Bump(40)
         IfCondition EqualTo(p, 0) ThenBlock: { ReturnValue(0) }
         WRMEM_64(p, kind)
         WRMEM_64(p, 8, node)
@@ -29,9 +29,15 @@ Function.SQL.Collect {
         IfCondition EqualTo(SQL.Kind(node), SQLK.JOIN) ThenBlock: {
             SQL.FixJoin(node)
             IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(0) }
-            IfCondition EqualTo(SQL.Flags(node), SQLJ.LEFT) ThenBlock: {
+            // Item kind 1 left, 2 right, 3 full. The right input stays one
+            // item so its ON is not applied as a WHERE.
+            okind = 0
+            IfCondition EqualTo(SQL.Flags(node), SQLJ.LEFT) ThenBlock: { okind = 1 }
+            IfCondition EqualTo(SQL.Flags(node), SQLJ.RIGHT) ThenBlock: { okind = 2 }
+            IfCondition EqualTo(SQL.Flags(node), SQLJ.FULL) ThenBlock: { okind = 3 }
+            IfCondition NotEqual(okind, 0) ThenBlock: {
                 SQL.Collect(SQL.A(node), items, preds)
-                it = SQL.Item(1, SQL.B(node), SQL.C(node))
+                it = SQL.Item(okind, SQL.B(node), SQL.C(node))
                 WRMEM_64(it, 24, Array.Size(items))
                 Array.Push(items, it)
                 ReturnValue(0)
@@ -1336,6 +1342,152 @@ Function.SQL.EarlyOk {
     }
 }
 
+// Right and full joins remember which right-hand frames satisfied ON.
+Function.SQL.MarkFr {
+    Input: it: Address
+    Input: fr: Address
+    Body: {
+        seen = RDMEM_64(it, 32)
+        IfCondition EqualTo(seen, 0) ThenBlock: {
+            seen = Hash.New()
+            WRMEM_64(it, 32, seen)
+        }
+        key = SQL.IntText(fr)
+        Hash.Set(seen, key, 1)
+        ReturnValue(0)
+    }
+}
+
+Function.SQL.SeenFr {
+    Input: it: Address
+    Input: fr: Address
+    Output: Integer
+    Body: {
+        seen = RDMEM_64(it, 32)
+        IfCondition EqualTo(seen, 0) ThenBlock: { ReturnValue(0) }
+        key = SQL.IntText(fr)
+        IfCondition EqualTo(Hash.Get(seen, key), 0) ThenBlock: { ReturnValue(0) }
+        ReturnValue(1)
+    }
+}
+
+// Null frames for items 0..n-1, in walk order.
+Function.SQL.NullPrefix {
+    Input: items: Address
+    Input: n: Integer
+    Output: Address
+    Body: {
+        bind = SQL.BindEmpty()
+        i = 0
+        WhileLoop LessThan(i, n) {
+            nit = Array.Get(items, i)
+            node = RDMEM_64(nit, 8)
+            pad = SQL.Proto(node)
+            IfCondition EqualTo(pad, 0) ThenBlock: { ReturnValue(0) }
+            nxt = SQL.BindAdd(bind, pad)
+            bind = nxt
+            i = Add(i, 1)
+        }
+        ReturnValue(bind)
+    }
+}
+
+// A USING column stays in the left table's slot. On a right-only row that
+// slot is null, so copy the right-hand value (coalesce for FULL).
+Function.SQL.UsingFill {
+    Input: bind: Address
+    Input: fr: Address
+    Body: {
+        hid = RDMEM_64(fr, 64)
+        IfCondition EqualTo(hid, 0) ThenBlock: { ReturnValue(0) }
+        names = RDMEM_64(fr)
+        vs = RDMEM_64(fr, 8)
+        h = 0
+        nh = Array.Size(hid)
+        WhileLoop LessThan(h, nh) {
+            nm = Array.Get(hid, h)
+            val = 0
+            found = 0
+            sc = 0
+            ns = Array.Size(names)
+            WhileLoop LessThan(sc, ns) {
+                cn = Array.Get(names, sc)
+                IfCondition EqualTo(SQL.EqStr(cn, nm), 1) ThenBlock: {
+                    val = Array.Get(vs, sc)
+                    found = 1
+                    sc = ns
+                }
+                IfCondition EqualTo(found, 0) ThenBlock: { sc = Add(sc, 1) }
+            }
+            IfCondition EqualTo(found, 1) ThenBlock: {
+                bi = 0
+                nb = Array.Size(bind)
+                placed = 0
+                WhileLoop LessThan(bi, nb) {
+                    pf = Array.Get(bind, bi)
+                    pnames = RDMEM_64(pf)
+                    pc = 0
+                    np = Array.Size(pnames)
+                    WhileLoop LessThan(pc, np) {
+                        pn = Array.Get(pnames, pc)
+                        IfCondition EqualTo(SQL.EqStr(pn, nm), 1) ThenBlock: {
+                            pvs = RDMEM_64(pf, 8)
+                            cur = Array.Get(pvs, pc)
+                            IfCondition EqualTo(SQL.IsNull(cur), 1) ThenBlock: { Array.Set(pvs, pc, val) }
+                            placed = 1
+                            pc = np
+                        }
+                        IfCondition EqualTo(placed, 0) ThenBlock: { pc = Add(pc, 1) }
+                    }
+                    IfCondition EqualTo(placed, 1) ThenBlock: { bi = nb }
+                    IfCondition EqualTo(placed, 0) ThenBlock: { bi = Add(bi, 1) }
+                }
+            }
+            h = Add(h, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
+// Unmatched right rows of RIGHT and FULL joins, after every left row has
+// been seen. Each one is null-padded on the left and walked through the
+// joins that follow.
+Function.SQL.OuterTail {
+    Input: items: Address
+    Input: preds: Address
+    Input: pack: Address
+    Input: out: Address
+    Body: {
+        s = 0
+        n = Array.Size(items)
+        WhileLoop And(LessThan(s, n), EqualTo(SQLS.err, 0)) {
+            it = Array.Get(items, s)
+            kind = RDMEM_64(it)
+            IfCondition Or(EqualTo(kind, 2), EqualTo(kind, 3)) ThenBlock: {
+                node = RDMEM_64(it, 8)
+                frs = SQL.CachedRows(node, pack, s)
+                IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(0) }
+                f = 0
+                nf = Array.Size(frs)
+                WhileLoop And(LessThan(f, nf), EqualTo(SQLS.err, 0)) {
+                    fr = Array.Get(frs, f)
+                    IfCondition EqualTo(SQL.SeenFr(it, fr), 0) ThenBlock: {
+                        bind = SQL.NullPrefix(items, s)
+                        IfCondition EqualTo(bind, 0) ThenBlock: { ReturnValue(0) }
+                        SQL.UsingFill(bind, fr)
+                        Array.Push(bind, fr)
+                        nxt = Add(s, 1)
+                        SQL.JoinWalk(items, preds, pack, nxt, bind, out)
+                    }
+                    f = Add(f, 1)
+                }
+            }
+            s = Add(s, 1)
+        }
+        ReturnValue(0)
+    }
+}
+
 // One path array, pushed and popped. Base-table scans are cached so a
 // 10-way join does not bump a fresh frame for every partial row.
 Function.SQL.JoinWalk {
@@ -1360,9 +1512,11 @@ Function.SQL.JoinWalk {
         on = RDMEM_64(it, 16)
         frs = SQL.CachedRows(node, pack, s)
         IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(0) }
-        IfCondition EqualTo(kind, 1) ThenBlock: {
+        IfCondition Or(EqualTo(kind, 1), Or(EqualTo(kind, 2), EqualTo(kind, 3))) ThenBlock: {
             // An equality ON term picks the candidate rows from the hash
             // index like an inner join; the whole ON still decides a match.
+            // Kind 2 is RIGHT (no left-only pad). Kind 3 is FULL. Both record
+            // which right rows matched so the unmatched tail can be emitted.
             cand = frs
             ixl = RDMEM_64(pack, 24)
             onp = Array.Get(RDMEM_64(pack, 40), s)
@@ -1376,11 +1530,13 @@ Function.SQL.JoinWalk {
             f = 0
             nf = Array.Size(cand)
             WhileLoop LessThan(f, nf) {
-                Array.Push(bind, Array.Get(cand, f))
+                frx = Array.Get(cand, f)
+                Array.Push(bind, frx)
                 SQLS.scope = bind
                 ok = 1
                 IfCondition NotEqual(on, 0) ThenBlock: { ok = SQL.EvalTruth(on) }
                 IfCondition EqualTo(ok, 1) ThenBlock: {
+                    IfCondition NotEqual(kind, 1) ThenBlock: { SQL.MarkFr(it, frx) }
                     matched = 1
                     SQL.JoinWalk(items, preds, pack, Add(s, 1), bind, out)
                 }
@@ -1388,7 +1544,7 @@ Function.SQL.JoinWalk {
                 IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(0) }
                 f = Add(f, 1)
             }
-            IfCondition EqualTo(matched, 0) ThenBlock: {
+            IfCondition And(EqualTo(matched, 0), NotEqual(kind, 2)) ThenBlock: {
                 pad = SQL.Proto(node)
                 IfCondition NotEqual(pad, 0) ThenBlock: {
                     Array.Push(bind, pad)
@@ -1399,18 +1555,25 @@ Function.SQL.JoinWalk {
             ReturnValue(0)
         }
         list = frs
-        ix2 = RDMEM_64(pack, 24)
-        hashes = 0
-        IfCondition NotEqual(ix2, 0) ThenBlock: { hashes = Array.Get(ix2, s) }
-        hit = SQL.ProbeList(frs, hashes, preds, RDMEM_64(pack, 32))
-        IfCondition NotEqual(hit, 0) ThenBlock: { list = hit }
+        // A later RIGHT or FULL still has to see this row so a match is
+        // recorded. WHERE runs at the leaf, after that mark.
+        hold = SQL.LaterOuter(items, s)
+        IfCondition EqualTo(hold, 0) ThenBlock: {
+            ix2 = RDMEM_64(pack, 24)
+            hashes = 0
+            IfCondition NotEqual(ix2, 0) ThenBlock: { hashes = Array.Get(ix2, s) }
+            hit = SQL.ProbeList(frs, hashes, preds, RDMEM_64(pack, 32))
+            IfCondition NotEqual(hit, 0) ThenBlock: { list = hit }
+        }
         IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(0) }
         f2 = 0
         nf2 = Array.Size(list)
         WhileLoop LessThan(f2, nf2) {
             Array.Push(bind, Array.Get(list, f2))
             SQLS.scope = bind
-            IfCondition EqualTo(SQL.EarlyOk(preds), 1) ThenBlock: {
+            go = 1
+            IfCondition EqualTo(hold, 0) ThenBlock: { go = SQL.EarlyOk(preds) }
+            IfCondition EqualTo(go, 1) ThenBlock: {
                 SQL.JoinWalk(items, preds, pack, Add(s, 1), bind, out)
             }
             Array.Pop(bind)
@@ -1559,7 +1722,7 @@ Function.SQL.OrderFrom {
         i = 0
         WhileLoop LessThan(i, n) {
             it = Array.Get(items, i)
-            IfCondition EqualTo(RDMEM_64(it), 1) ThenBlock: {
+            IfCondition NotEqual(RDMEM_64(it), 0) ThenBlock: {
                 Array.Push(out, it)
                 fr = SQL.Proto(RDMEM_64(it, 8))
                 IfCondition NotEqual(fr, 0) ThenBlock: { bound = SQL.BindAdd(bound, fr) }
@@ -1576,6 +1739,25 @@ Function.SQL.OrderFrom {
         }
         back = Add(out, 0)
         ReturnValue(back)
+    }
+}
+
+// 1 when a later item is RIGHT or FULL. WHERE on earlier tables must
+// not drop rows before those joins record which right rows matched.
+Function.SQL.LaterOuter {
+    Input: items: Address
+    Input: i: Integer
+    Output: Integer
+    Body: {
+        n = Array.Size(items)
+        j = Add(i, 1)
+        WhileLoop LessThan(j, n) {
+            jt = Array.Get(items, j)
+            jk = RDMEM_64(jt)
+            IfCondition Or(EqualTo(jk, 2), EqualTo(jk, 3)) ThenBlock: { ReturnValue(1) }
+            j = Add(j, 1)
+        }
+        ReturnValue(0)
     }
 }
 
@@ -1609,7 +1791,7 @@ Function.SQL.JoinAll {
             // A WHERE term on the right side of a LEFT JOIN must see the
             // NULL-extended row, so only that item's own ON terms may filter
             // its rows early (the ON is still evaluated in full).
-            IfCondition EqualTo(RDMEM_64(it), 1) ThenBlock: {
+            IfCondition NotEqual(RDMEM_64(it), 0) ThenBlock: {
                 onp = Array.Create(2)
                 SQL.SplitAnd(RDMEM_64(it, 16), onp)
                 ont = Array.Create(Add(Array.Size(onp), 1))
@@ -1618,11 +1800,25 @@ Function.SQL.JoinAll {
                     Array.Push(ont, 0)
                     oi = Add(oi, 1)
                 }
-                Array.Push(locals, SQL.TakeLocal(RDMEM_64(it, 8), onp, ont))
+                // RIGHT and FULL keep every right row in the cache. An ON
+                // term that mentions only that side still leaves the other
+                // rows unmatched, and the tail has to emit them.
+                knd = RDMEM_64(it)
+                IfCondition Or(EqualTo(knd, 2), EqualTo(knd, 3)) ThenBlock: {
+                    Array.Push(locals, Array.Create(1))
+                } ElseBlock: {
+                    locn = SQL.TakeLocal(RDMEM_64(it, 8), onp, ont)
+                    Array.Push(locals, locn)
+                }
                 Array.Push(onsplit, onp)
             } ElseBlock: {
-                Array.Push(locals, SQL.TakeLocal(RDMEM_64(it, 8), preds, taken))
-                Array.Push(onsplit, 0)
+                IfCondition EqualTo(SQL.LaterOuter(items, i), 1) ThenBlock: {
+                    Array.Push(locals, Array.Create(1))
+                    Array.Push(onsplit, 0)
+                } ElseBlock: {
+                    Array.Push(locals, SQL.TakeLocal(RDMEM_64(it, 8), preds, taken))
+                    Array.Push(onsplit, 0)
+                }
             }
             Array.Push(slots, 0)
             Array.Push(filled, 0)
@@ -1649,6 +1845,8 @@ Function.SQL.JoinAll {
         WRMEM_64(pack, 32, Array.Create(0))
         SQL.JoinWalk(items, rest, pack, 0, path, out)
         Array.Destroy(path)
+        IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(Array.Create(1)) }
+        SQL.OuterTail(items, rest, pack, out)
         IfCondition NotEqual(SQLS.err, 0) ThenBlock: { ReturnValue(Array.Create(1)) }
         aligned = Array.Create(Array.Size(out))
         ai = 0
@@ -1763,21 +1961,29 @@ Function.SQL.Distinct {
     }
 }
 
+// nulls: 0 default (nulls are smaller, so DESC puts them last), 1 FIRST, 2 LAST.
 Function.SQL.CmpKV {
     Input: x: Address
     Input: y: Address
     Input: desc: Integer
     Input: coll: Integer
+    Input: nulls: Integer
     Output: Integer
     Body: {
-        c = 0
-        IfCondition And(EqualTo(SQL.IsNull(x), 1), EqualTo(SQL.IsNull(y), 1)) ThenBlock: {
-            c = 0
-        } ElseBlock: {
-            IfCondition EqualTo(SQL.IsNull(x), 1) ThenBlock: { c = -1 }
-            IfCondition EqualTo(SQL.IsNull(y), 1) ThenBlock: { c = 1 }
-            IfCondition And(EqualTo(SQL.IsNull(x), 0), EqualTo(SQL.IsNull(y), 0)) ThenBlock: { c = SQL.CmpColl(x, y, coll) }
+        nx = SQL.IsNull(x)
+        ny = SQL.IsNull(y)
+        IfCondition And(EqualTo(nx, 1), EqualTo(ny, 1)) ThenBlock: { ReturnValue(0) }
+        IfCondition Or(EqualTo(nx, 1), EqualTo(ny, 1)) ThenBlock: {
+            c = 1
+            IfCondition EqualTo(nx, 1) ThenBlock: { c = -1 }
+            // NULLS FIRST/LAST name a side and ignore DESC. Default nulls
+            // are smaller, so DESC alone moves them to the end.
+            IfCondition EqualTo(nulls, 2) ThenBlock: { ReturnValue(Negate(c)) }
+            IfCondition EqualTo(nulls, 1) ThenBlock: { ReturnValue(c) }
+            IfCondition NotEqual(desc, 0) ThenBlock: { ReturnValue(Negate(c)) }
+            ReturnValue(c)
         }
+        c = SQL.CmpColl(x, y, coll)
         IfCondition NotEqual(desc, 0) ThenBlock: { ReturnValue(Negate(c)) }
         ReturnValue(c)
     }
@@ -1832,6 +2038,7 @@ Function.SQL.OrderKeys {
             IfCondition EqualTo(SQL.Kind(ex), SQLK.COL) ThenBlock: {
                 ocoll = SQL.CollOf(Array.Get(srcs, i), SQL.B(ex))
             }
+            IfCondition EqualTo(SQL.Kind(ex), SQLK.COLL) ThenBlock: { ocoll = SQL.Flags(ex) }
             Array.Push(keys, va)
             Array.Push(keys, ocoll)
             o = SQL.B(o)
@@ -1857,6 +2064,9 @@ Function.SQL.OrderCmp {
             va = Array.Get(ka, p)
             vb = Array.Get(kb, p)
             c = 2
+            pack = Array.Get(descs, t)
+            desc = BitwiseAnd(pack, 1)
+            nmode = Divide(pack, 4)
             // Two integers or two reals: compare directly (collation does not
             // apply to numbers); everything else takes the general path.
             IfCondition And(NotEqual(va, 0), NotEqual(vb, 0)) ThenBlock: {
@@ -1876,10 +2086,13 @@ Function.SQL.OrderCmp {
                         IfCondition EqualTo(Float_Lt(ra, rb), 1) ThenBlock: { c = -1 }
                         IfCondition EqualTo(Float_Gt(ra, rb), 1) ThenBlock: { c = 1 }
                     }
-                    IfCondition And(NotEqual(c, 2), NotEqual(Array.Get(descs, t), 0)) ThenBlock: { c = Negate(c) }
+                    IfCondition And(NotEqual(c, 2), NotEqual(desc, 0)) ThenBlock: { c = Negate(c) }
                 }
             }
-            IfCondition EqualTo(c, 2) ThenBlock: { c = SQL.CmpKV(va, vb, Array.Get(descs, t), Array.Get(ka, Add(p, 1))) }
+            IfCondition EqualTo(c, 2) ThenBlock: {
+                collk = Array.Get(ka, Add(p, 1))
+                c = SQL.CmpKV(va, vb, desc, collk, nmode)
+            }
             IfCondition NotEqual(c, 0) ThenBlock: { ReturnValue(c) }
             t = Add(t, 1)
         }
@@ -1912,7 +2125,10 @@ Function.SQL.SortRows {
         descs = Array.Create(4)
         o0 = order
         WhileLoop NotEqual(o0, 0) {
-            Array.Push(descs, SQL.Flags(o0))
+            fl0 = SQL.Flags(o0)
+            nc0 = SQL.C(o0)
+            pack0 = Add(fl0, Multiply(nc0, 4))
+            Array.Push(descs, pack0)
             o0 = SQL.B(o0)
         }
         i = 0
