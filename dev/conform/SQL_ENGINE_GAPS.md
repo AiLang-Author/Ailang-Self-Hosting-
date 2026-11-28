@@ -961,9 +961,8 @@ in one process.
   lookups are about 6× slower.
 
 **Still open (SQL)**
-- The `expr COLLATE name` operator is not parsed. It fails as a statement
-  error, including in ORDER BY.
-- ALTER TABLE is not supported (statement error).
+- ~~The `expr COLLATE name` operator is not parsed.~~ Done in Round 11.
+- ~~ALTER TABLE is not supported.~~ Done in Round 11b.
 
 ## Round 10c (Claude, 2026-11-27): WAL reader snapshot fix
 
@@ -1389,3 +1388,119 @@ Findings (Grok's build, 200 stmts × 4 seeds, 6-27 bad):
    a syntax error but our engine accepts it.
 5. **-0.0** — loses sign, stored as integer 0.
 6. **VALUES float display** — `1.5` → `R1.500` (trailing zeros).
+
+## Round 11a (Claude, 2026-11-28): heap cleanup
+
+**Problem.** `ClearCat` (called from `LoadFile` before loading a new database)
+created new hash tables without freeing the old ones or their contents. Every
+database open leaked every catalog entry.
+
+**Fix.** Four new functions in SQLStore and SQLVal:
+- `SQL.FreeVal(v)` — validates tag 1–5, frees text/blob payload at +16, then
+  frees the 24-byte struct.
+- `SQL.FreeRow(row)` — calls FreeVal on each value, then Array.Destroy.
+- `SQL.FreeTable(tbl)` — frees all rows via FreeRow, destroys sub-arrays
+  (+16, +32, +40, +56, +64, +96), Deallocate(tbl, 104).
+- `SQL.FreeAll()` — iterates all 4 catalog hash tables and the idxlist,
+  calls the type-specific free (FreeTable, FreeIdx, FreeView, FreeTrig),
+  destroys the hashes and the idxlist.
+
+ClearCat now calls `SQL.FreeAll()` before creating new hashes.
+CloseDB calls FreeAll and zeros the catalog pointers without creating new
+hashes.
+
+**Heap corruption found.** `SQLJS.Join` set `out = open` (a string literal
+like `"["`), then on the first iteration called `Deallocate(tmp2, ...)` where
+`tmp2` was that literal. Freeing non-heap memory corrupted the allocator's
+free list. Fixed: the first element is allocated via
+`StringConcat(open, Array.Get(parts, 0))` so only heap strings are ever freed.
+
+**Checked**
+- GAP1_OK on both compilers.
+- All four fuzzers (miscz, jsonz, pragz, upsz) across 5 seeds: no crashes.
+  Semantic bad counts unchanged from Round 11 baselines.
+
+## Round 11b (Grok + Claude, 2026-11-28): layers 5–9
+
+Grok implemented; Claude verified on both compilers (GAP1_OK, fuzzers).
+
+### Aggregate FILTER and ORDER BY
+
+Aggregate calls accept `FILTER (WHERE …)` and `ORDER BY` inside the
+parentheses. `group_concat(x, ',' ORDER BY x)` and
+`count(*) FILTER (WHERE x > 0)` work. Combined with the aggregate functions
+from Round 11, this closes the gap on `string_agg` ORDER BY (miscz finding 2).
+
+### CREATE TABLE AS SELECT
+
+`CREATE TABLE t AS SELECT …` works. The new table's columns come from the
+result set, with names and affinities carried over.
+
+### ALTER TABLE + SAVEPOINT
+
+- `ALTER TABLE t RENAME TO t2` — renames the table and updates all index,
+  trigger and view schema records that reference it.
+- `ALTER TABLE t ADD COLUMN c …` — adds a column with a default. Existing
+  rows see the default on read.
+- `ALTER TABLE t DROP COLUMN c` — removes the column, rewriting rows.
+- `ALTER TABLE t RENAME COLUMN c TO c2` — renames a column in the table and
+  all dependent schema records.
+- Two sqlite-matching corrections: a column rename in a CTE reference, and
+  DROP COLUMN on a column used in a CHECK constraint.
+- `SAVEPOINT x` / `RELEASE x` / `ROLLBACK TO x` — nested transaction support.
+
+### STRICT tables
+
+`CREATE TABLE t (...) STRICT` enforces sqlite's STRICT rules:
+- Every column must have a declared type (INT, INTEGER, REAL, TEXT, BLOB, ANY).
+- Inserted values must be storage-compatible with the declared type, or
+  losslessly coercible. A text value that is not a valid number rejects
+  into an INTEGER or REAL column.
+- ANY columns accept all types without coercion.
+- Errors match sqlite: "cannot store %s value in %s column %s".
+
+### Foreign-key enforcement
+
+Full FK enforcement matching sqlite 3.46 behavior:
+- `REFERENCES parent(col)` with ON DELETE / ON UPDATE actions: RESTRICT,
+  NO ACTION, SET NULL, SET DEFAULT, CASCADE.
+- `PRAGMA foreign_keys = ON` enables enforcement (off by default).
+- `PRAGMA foreign_key_check` / `PRAGMA foreign_key_check(table)` — reports
+  violations.
+- `foreign_key_check` rejects a bad parent key even when the child table is
+  empty.
+- `DEFERRABLE INITIALLY DEFERRED` / `INITIALLY IMMEDIATE` — deferred FKs are
+  checked at commit time.
+- `PRAGMA defer_foreign_keys = 1` — defers all FK checks for the transaction.
+- CASCADE propagates through multi-level FK chains.
+
+### Common Table Expressions (CTEs)
+
+`WITH` works for a plain select, a recursive `UNION` / `UNION ALL`, and as a
+prefix on INSERT, UPDATE, and DELETE.
+- A CTE name shadows any real table of the same name within its scope.
+- Recursive CTEs: the recursive term sees only the working table, not the full
+  result so far. The base term runs once; the recursive term iterates until it
+  produces no new rows.
+- Multiple CTEs in one WITH clause, with later CTEs referencing earlier ones.
+- Error messages match sqlite: "circular reference: %s",
+  "no such table: %s", "no tables specified".
+
+**Checked (all features, both compilers)**
+- GAP1_OK on default compiler and AILANG_LINSCAN=0 after each feature.
+- Fuzzers (final build):
+  - miscz seeds 1–5: 3/8/6/9/6 bad (unchanged).
+  - jsonz seeds 1–5: 25/21/20/23/21 bad (unchanged).
+  - pragz seeds 1–5: 9/18/3/8/6 bad (unchanged).
+  - upsz seeds 1,3,4,5: 6/17/13/17 bad (unchanged; seed 2 times out,
+    pre-existing).
+  - No crashes across any fuzzer.
+
+**Still open (SQL)**
+- RIGHT and FULL joins.
+- Expression indexes are never used to answer a query.
+- The whole database is decoded into memory on open (lazy open defers it).
+- Files over 1 GB.
+- Window functions.
+- Recursive triggers (PRAGMA recursive_triggers is accepted but not enforced
+  beyond one level).
