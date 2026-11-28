@@ -1260,7 +1260,7 @@ Tables without expression terms take the old paths.
 - temptest, walt, walt2, k32, conc, rdr (plain and idx), kill: clean.
 - walconc fresh / kill: clean.
 - fuzz.py: 778 ok.
-- sqllogictest: 622 files, 5,939,879 tests, 0 errors (linscan, 410 s). The non-linscan run was still in progress at commit time.
+- sqllogictest: 622 files, 5,939,879 tests, 0 errors (410 s linscan, 498 s non-linscan).
 
 **Still open**
 - Expression indexes are never used to answer a query, for example
