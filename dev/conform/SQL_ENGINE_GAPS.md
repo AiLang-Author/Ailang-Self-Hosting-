@@ -1270,3 +1270,122 @@ Tables without expression terms take the old paths.
 - In a UNIQUE check the incoming row's rowid is not known yet, so an index
   expression that reads `rowid` itself (not the INTEGER PRIMARY KEY column)
   sees 0 there.
+
+---
+
+## Round 11: Grok layers 0–4 verification (2026-11-28)
+
+Grok added COLLATE operator, IS [NOT] DISTINCT FROM, NULLS FIRST/LAST,
+bind parameters (tokenized, treated as NULL), soundex, sqlite_source_id,
+sqlite_compileoption_used/get, load_extension (rejected), string_agg,
+json_group_array/json_group_object, the full json1 scalar API (json,
+json_array, json_object, json_extract, json_insert, json_replace, json_set,
+json_remove, json_patch, json_quote, json_valid, json_type, json_pretty,
+json_error_position, json_array_length, jsonb), -> / ->> operators, pragmas
+(table_info, table_xinfo, index_list, index_info, table_list, function_list,
+foreign_key_list, integrity_check, quick_check, user_version, application_id,
+schema_version, page_size, page_count, freelist_count, journal_mode, encoding,
+compile_options, cache_size, synchronous, recursive_triggers, foreign_keys,
+auto_vacuum, case_sensitive_like, query_only, busy_timeout, wal_checkpoint,
+optimize), UPSERT (ON CONFLICT DO NOTHING / DO UPDATE), RETURNING on
+INSERT/UPDATE/DELETE, and standalone VALUES.
+
+**Verification run against frozen snapshot of Grok's tree (commit 798fdeae +
+~2500 uncommitted lines across 12 SQLiteSQL files and Library.JSON).**
+
+### Gate
+- sqllogictest: 622 files, 5,939,879 tests, **0 errors**, 472 s (linscan).
+
+### Existing fuzzers (linscan + non-linscan)
+- xidxz 15/15, pidxz 15/15, idxz 15/15, lazyz 15/15, sortz 15/15: **clean**.
+- cmpz 8/8, rngz 8/8, fnz 8/8, dtz 8/8: **clean**.
+- dfz2 8/8, jnz 6/6, ccz, shadow, temptest: **clean**.
+- walt, walt2, walconc (fresh + kill), k32, conc, rdr (plain + idx), kill: **clean**.
+- **dfz: 3 of 8 seeds FAIL** — `integrity_check` reports missing/non-unique
+  entries in a UNIQUE index with COLLATE NOCASE. Root cause: when an index
+  term is an expression that the parser wraps in a COLLATE node, `ParseExpr`
+  returns `COLL(lower(c))`, but the index-term code stored the full source
+  text including the COLLATE clause as the expression text, then `IdxTail`
+  parsed a *second* COLLATE. The collation was applied, but the expression
+  text was wrong, so DupKey matched on the wrong text. **Fixed**: strip the
+  outer COLL node and trim the source text before `COLLATE`. Patched build:
+  dfz 8/8 clean.
+- **fuzz.py: 50 CORRUPT + 4 ACCEPTS-INVALID of 800** — same root cause.
+  Patched build: **800/800 ok**.
+
+### New fuzzers written
+
+**jsonz.py** — JSON functions and -> / ->> against sqlite3. Random documents
+(nested objects/arrays, escapes, unicode, big numbers, JSON5 forms, malformed
+text) meet random paths in every json_* scalar; also json_group_array /
+json_group_object over grouped tables.
+
+Findings (Grok's build, 200 exprs × 3 seeds, ~48% bad):
+1. **json_array() / json_object() buffer never resets** — the `SQLJS.Join`
+   function takes `open` ("["  or "{") as the initial buffer but `StringConcat`
+   appends to the previous call's result, so `json_array()` returns `[]`,
+   then `json_array(1,2)` returns `[1,2][]1,2]`, etc.
+2. **json_valid(doc, flags)** — rejects 2-argument form (`wrong number of
+   arguments`). sqlite 3.45+ accepts it.
+3. **json_pretty()** — same: rejects 1- and 2-argument forms.
+4. **json_array(0 args)** — rejects 0 arguments.
+5. **Object key ordering not preserved** — `json('{"[1]":{},"0":"12"}')` →
+   `{"0":"12","[1]":{}}`. sqlite preserves insertion order.
+6. **\u escapes in JSON** — `é` becomes `u00e9` (backslash-u dropped).
+   Surrogate pairs (`😀`) also lose the prefix.
+7. **json_set/json_replace on scalar root** — `json_set('1', '$', 2)` returns
+   `1` instead of `2`. The `$` path should replace the whole document.
+8. **Large integers** — `123456789012345678901234567890` becomes
+   `-4362896299872285998` (i64 overflow, not preserved as text).
+9. **JSON5 forms** — `+5`, `.5`, `5.`, `Infinity` are valid JSON5 that
+   sqlite 3.46 accepts via `json_valid(x, 2)`; we reject them. (Low priority.)
+10. **Bad path `'$a'`** not caught — `json_extract(doc, '$a')` should error but
+    returns NULL. `json_remove` also ignores it.
+11. **Negative integer array index** — `doc -> -1` should error per sqlite but
+    returns NULL.
+
+**upsz.py** — UPSERT + RETURNING against sqlite3. Random DML stream with
+ON CONFLICT DO NOTHING/UPDATE, multi-clause upserts, INSERT...SELECT, triggers,
+RETURNING on all three write statements.
+
+Findings (Grok's build, 80 stmts × 4 seeds, ~25-40% bad):
+1. **ON CONFLICT with target WHERE clause** — `ON CONFLICT (c) WHERE b > 2 DO
+   UPDATE SET ...` errors instead of matching.
+2. **Multi-clause upsert** — `ON CONFLICT (c) DO NOTHING ON CONFLICT (c collate
+   nocase) DO UPDATE ...` errors.
+3. **OR FAIL + upsert** — should abort (error) on second-row conflict but our
+   engine applies the upsert and succeeds.
+4. **RETURNING rows from DELETE** — wrong rows returned; some rows missing.
+5. **RETURNING after UPSERT** — when DO NOTHING fires, our engine still returns
+   a row (should return nothing).
+6. **RETURNING from UPDATE with no matching rows** — returns stale rows.
+7. **changes() after UPSERT DO NOTHING** — reports wrong count.
+8. **Trigger log differences** — `new.a` in a BEFORE INSERT trigger sees wrong
+   values when UPSERT runs.
+9. **OR REPLACE + RETURNING** — returns too many or wrong rows.
+
+**pragz.py** — pragma catalog reads and header get/set against sqlite3.
+
+Findings (Grok's build, 80 stmts × 4 seeds, 12-38 bad):
+1. **table_info / table_xinfo type names** — returns lowercase (`integer`)
+   instead of uppercase as stored in CREATE TABLE (`INTEGER`).
+2. **table_list(t)** — returns all tables instead of filtering by the argument.
+3. **index_info on expression index** — returns `cid=-2` and NULL name for an
+   expression column; sqlite returns the column number and name.
+4. **page_count** — off by one.
+5. **freelist_count** — reports 0 when sqlite reports 1.
+6. **function_list** — different row format; missing -> and ->> entries.
+
+**miscz.py** — NULLS FIRST/LAST, IS [NOT] DISTINCT FROM, COLLATE operator,
+standalone VALUES, string_agg, soundex against sqlite3.
+
+Findings (Grok's build, 200 stmts × 4 seeds, 6-27 bad):
+1. **GROUP BY result ordering** — `group_concat`/`string_agg` grouped queries
+   return groups in wrong order vs sqlite.
+2. **string_agg(col, sep ORDER BY col)** — ORDER BY inside aggregate not
+   supported (errors).
+3. **avg(distinct b) / total(distinct b)** — returns integer instead of real.
+4. **COLLATE on integer literal** — `13 collate binary` in ORDER BY should be
+   a syntax error but our engine accepts it.
+5. **-0.0** — loses sign, stored as integer 0.
+6. **VALUES float display** — `1.5` → `R1.500` (trailing zeros).
