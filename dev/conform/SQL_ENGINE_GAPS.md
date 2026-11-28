@@ -1173,3 +1173,100 @@ returns at once, and SameKey reads the cell only on a full key match.
   remove most of the 0.16 s above.
 - sqlite3 rejects subqueries, non-deterministic functions and other tables in
   a partial index's WHERE. We do not check for these.
+
+## Round 10g (Claude, 2026-11-27): indexes on expressions
+
+`CREATE [UNIQUE] INDEX ... ON t(expr [COLLATE x] [ASC|DESC], ...)` now works,
+with or without a partial WHERE. A file that has one opens. Before, the index
+column list accepted only bare names, so such a file could not be opened.
+
+**How a term is represented**
+- Every index term is parsed as an expression. A bare, unqualified name
+  (possibly parenthesized) is still a column term, so existing indexes parse
+  as before. Anything else is kept as source text.
+- A key term `c >= 0` is column c. `c < 0` is expression `-(1 + c)` in
+  `SQLS.kexprs`, an append-only list, so an id never dangles.
+- Each term's collation goes in `SQLS.kxcoll`: its COLLATE, else BINARY, as
+  in sqlite3.
+- Every CREATE INDEX registers its own ids, so an id names one index's term.
+- `SQL.KeyEval(tbl, row, rid, c, node)` gives a term's value. An expression
+  sees only the row's columns. Values are bump-allocated: each caller takes a
+  mark and calls `SQL.ARewind` once the value is used. Nothing is copied to
+  the heap, which never frees values.
+
+**Where terms are evaluated**
+- **Index build** (`SQL.IndexCells`): each expression is parsed once
+  (`SQL.KeyNodes`). Values are computed once per row for the sort
+  (`SQLS.kxv`, read by `SQL.KeyCmp`) and again in `SQL.EncodeKey`. Everything
+  is released at the end.
+- **Delta commit**: `SQL.EncodeKey` and `SQLD.Probe` evaluate the old and new
+  row, then release the values after the b-tree edit.
+- **UNIQUE checks**:
+  - `SQL.SameKey` hands keys with an expression term to `SQL.SameKeyX`.
+  - `SQL.ConflictsIx` finds candidates through the SQLIX lookup hash for the
+    term. `SQLIX.Get` and `SQL.IxAdd` accept `c < 0`, keyed under the term's
+    collation; a superset is fine, since SameKey verifies.
+  - Without that hash, 20k inserts into a table with
+    `UNIQUE INDEX ON t(lower(c))` ran for more than 10 minutes, because every
+    insert scanned every row. Now: 0.82 s.
+- **CREATE UNIQUE INDEX** (`SQL.DupKey`): one parse, one evaluation per row,
+  arena released per row. Before, every row's collation key stayed in the
+  arena.
+- **CREATE time**: each expression is evaluated once on an all-NULL row, so an
+  unknown column fails the CREATE.
+- `SQL.EffColl`, `SQL.KeyRepl` and `SQLD.UseIndex` handle expression terms.
+  Seeks never use an index whose first term is an expression.
+
+**Found on the way.** Every term parser (CREATE INDEX, and table
+`PRIMARY KEY (...)` / `UNIQUE (...)`) read ASC/DESC before COLLATE. sqlite3's
+order is `term COLLATE x DESC`, so `c COLLATE nocase DESC` was a syntax error,
+and a file with such an index could not be opened. All three now read COLLATE
+first.
+
+**Cost.** 20k inserts plus 2k updates on a table with one index:
+
+| Index | Time |
+|---|---|
+| Plain, on b | 0.63 s |
+| UNIQUE, on c | 0.54 s |
+| On `(b % 97, lower(c))` | 0.80 s |
+| UNIQUE on `lower(c)` | 0.82 s |
+
+Tables without expression terms take the old paths.
+
+**Checked (both compilers)**
+- xidxz.py (new), 100 seeds clean. 22 expression shapes, including CAST, IIF,
+  NULLIF, comparisons, rowid arithmetic and mixed types, with COLLATE,
+  DESC, multi-term and partial indexes, in rollback and WAL mode. Tables have
+  up to 400 rows, filled after the indexes exist so UNIQUE indexes see
+  conflicts past the 32-row hash threshold. A random DML stream runs a few
+  statements per process.
+  - Each statement's outcome, the rows and the schema text must match sqlite3.
+  - integrity_check must pass.
+  - Every index b-tree, read from the file, must hold exactly sqlite3's
+    computed (terms…, rowid) tuples for the rows its WHERE accepts.
+  - Five deliberately broken builds are each caught:
+
+    | Broken in this build | Seeds caught |
+    |---|---|
+    | NULL encoded for expressions | 19/20 |
+    | No UNIQUE check on expression keys | 10/20 |
+    | Delta probe ignores expressions | 7/20 |
+    | Sort ignores expression values | 10/20 |
+    | Hash candidates dropped | 4/20 |
+
+- pidxz, idxz, lazyz, sortz, ccz, jnz: clean.
+- cmpz, rngz, fnz, dtz, dfz, shadow: clean.
+- temptest, walt, walt2, k32, conc, rdr (plain and idx), kill: clean.
+- walconc fresh / kill: clean.
+- fuzz.py: 778 ok.
+- sqllogictest: 622 files, 5,939,879 tests, 0 errors (linscan, 410 s). The non-linscan run was still in progress at commit time.
+
+**Still open**
+- Expression indexes are never used to answer a query, for example
+  `WHERE lower(c) = 'x'` through an index on `lower(c)`.
+- sqlite3 rejects non-deterministic functions, subqueries and other tables in
+  an index expression. We do not check for these.
+- In a UNIQUE check the incoming row's rowid is not known yet, so an index
+  expression that reads `rowid` itself (not the INTEGER PRIMARY KEY column)
+  sees 0 there.
