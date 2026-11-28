@@ -1106,3 +1106,70 @@ hour). It also decoded the table, defeating lazy open.
 - Seeks need the first index column. DESC indexes and collation-mismatched
   indexes are not used.
 
+## Round 10f (Claude, 2026-11-27): partial indexes
+
+`CREATE [UNIQUE] INDEX ... WHERE expr` now parses, and files that contain one
+open. The parser used to reject the WHERE outright, so such a file could not
+be opened at all.
+
+**How the WHERE is kept and used.** The WHERE is kept as source text, like a
+CHECK constraint, in the CIDX node (F), the index struct (+56, now 64 bytes),
+a UNIQUE key's meta cell (+24, now 32 bytes) and the `SQLD.Indexes` record
+(+32). `SQL.PartIn(tbl, w, row, rid)` evaluates it against one row. NULL
+counts as false. Only the row's own columns are visible. The parse and frame
+are released afterwards, so a whole-table pass does not grow the arena. It is
+used in these places:
+- **Full rebuild** (`SQL.IndexCells`, via `SQLS.kwhere`): only rows the WHERE
+  accepts get an entry.
+- **Delta commit** (`SQLD.ApplyRow`): the old and new row each have an entry
+  only if accepted. An UPDATE that moves a row into or out of the predicate
+  inserts or deletes that entry.
+- **UNIQUE checks** (`SQL.SameKey`, which every conflict path goes through):
+  two rows conflict only if both pass the WHERE. It is evaluated only once the
+  key values already match. `SQL.DupKey` (CREATE UNIQUE INDEX) skips rows the
+  WHERE rejects.
+- **Seeks** (`SQL.IdxFor`): partial indexes are never used, since they lack
+  rows.
+- **CREATE time**: the WHERE is evaluated once on an all-NULL row, so an
+  unknown column fails the CREATE ("no such column") instead of the commit.
+
+**Found on the way.** `SQL.KeepE` / `SQL.KeepH` borrowed `SQLS.outer` as a
+register and left it pointing at the statement node. During any
+CREATE INDEX / TABLE / VIEW, a name lookup that missed then walked that AST
+node as the outer-scope list and segfaulted. An unknown column in a partial
+WHERE hit it. Both now restore `SQLS.outer`.
+
+**Cost.** 20k inserts plus 2k updates on a table with one index: 0.79 s with
+a plain index, 0.95 s with a partial one (the WHERE is parsed for each row,
+as CHECK is). Tables without partial indexes are unaffected: a WHERE of 0
+returns at once, and SameKey reads the cell only on a full key match.
+
+**Checked (both compilers)**
+- pidxz.py (new), 100 seeds clean. A random DML stream (plain, OR REPLACE,
+  OR IGNORE, UPDATE moving rows across the predicate, DELETE, late
+  CREATE [UNIQUE] INDEX ... WHERE, DROP INDEX), in rollback and WAL mode, a
+  few statements per process (delta commit, lazy open, seeks). Each statement's
+  outcome must match sqlite3, as must the rows and the schema text. Each
+  index's entries are read straight from the b-tree and must be exactly the
+  rows its WHERE accepts.
+  - sqlite3's integrity_check alone misses extra entries in a partial index,
+    so the fuzzer reads the b-tree itself.
+  - Four deliberately broken builds are each caught. Ignoring the WHERE in the
+    unique check: 8/20 seeds. In the full rebuild: 17/20. In the delta apply:
+    13/20. Seeking through partial indexes: 8/20.
+- idxz, lazyz, sortz, ccz, jnz: clean.
+- cmpz, rngz, fnz, dtz, dfz, shadow: clean.
+- temptest, walt, walt2, k32, conc, rdr (plain and idx), kill: clean.
+- walconc fresh / kill: clean.
+- fuzz.py: 798 ok.
+- sqllogictest: 622 files, 5,939,879 tests, 0 errors (408 s linscan, 464 s non-linscan).
+
+**Still open**
+- Indexes on expressions (`CREATE INDEX ... ON t(a + b)`): still a syntax
+  error, so such a file still cannot be opened.
+- A partial index is never used to answer a query, even when the query's
+  WHERE implies the index's WHERE.
+- The WHERE text is parsed again for each row. Caching the parsed tree would
+  remove most of the 0.16 s above.
+- sqlite3 rejects subqueries, non-deterministic functions and other tables in
+  a partial index's WHERE. We do not check for these.
