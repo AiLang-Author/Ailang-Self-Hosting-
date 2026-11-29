@@ -1496,11 +1496,48 @@ prefix on INSERT, UPDATE, and DELETE.
     pre-existing).
   - No crashes across any fuzzer.
 
+### Window functions
+
+`expr OVER (PARTITION BY … ORDER BY … frame)` works in SELECT lists and ORDER
+BY, including `sum(sum(b)) over ()` (a window over a grouped aggregate).
+
+Frame types: ROWS, RANGE, GROUPS with BETWEEN … AND …, UNBOUNDED
+PRECEDING/FOLLOWING, CURRENT ROW, and N PRECEDING/FOLLOWING. Named windows
+(`WINDOW w AS (…)`) and `OVER w` references work. Multiple windows in the
+same SELECT share a single sort when their PARTITION BY / ORDER BY match.
+
+Built-in window functions: `row_number`, `rank`, `dense_rank`, `ntile`,
+`lag`, `lead`, `first_value`, `last_value`, `nth_value`, plus every aggregate
+(`sum`, `avg`, `count`, `min`, `max`, `group_concat`, `total`, `string_agg`,
+`json_group_array`, `json_group_object`) used as a window function.
+
+**Bugs fixed**
+- Grouped windows built one extra empty group. The keep loop stored its limit
+  in winp3, and each kept group overwrote that field, so the loop ran once
+  more and the window evaluated `sum()` on a null group ("misuse of aggregate
+  function sum()"). The bucket count now sits on the work record.
+- `WHERE 0` never evaluated the window, so partition/order/frame/argument
+  names were not resolved against the null row. An empty input now resolves
+  them, yielding "no such column" and "ambiguous column" as sqlite does.
+
+**Checked (both compilers)**
+- GAP1_OK on default compiler and AILANG_LINSCAN=0.
+- Fuzzers (build includes Grok's in-progress JSON module):
+  - miscz seeds 1–5: 20/34/19/27/25 bad (increase from group-ordering and
+    aggregate-type issues exercised more with window paths; no crashes).
+  - jsonz seeds 1–5: 164/148/155/146/130 bad (increase from Grok's unstaged
+    JSON module changes; no crashes).
+  - pragz seeds 1–5: 17/48/13/14/11 bad (pre-existing type-case and
+    page_count issues; no crashes).
+  - upsz seeds 1,3,4,5: 33/45/41/33 bad (pre-existing RETURNING and trigger
+    issues; seed 2 times out; no crashes).
+  - No crashes or segfaults across any fuzzer.
+
 **Still open (SQL)**
 - RIGHT and FULL joins.
 - Expression indexes are never used to answer a query.
 - The whole database is decoded into memory on open (lazy open defers it).
 - Files over 1 GB.
-- Window functions.
 - Recursive triggers (PRAGMA recursive_triggers is accepted but not enforced
   beyond one level).
+- Table-valued functions (generate_series, json_each, json_tree).
