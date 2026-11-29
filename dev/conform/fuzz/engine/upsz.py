@@ -114,6 +114,9 @@ while i < len(sts):
             bad += 1
             if bad <= 20: print("BAD", s[:200], "| sqlite", str(e)[:150], "| ours", str(g)[:150])
     i += len(batch)
+    # SFR reopens the DB each batch → connection state resets
+    try: rc.execute("delete from t where 0")  # reset changes() to 0
+    except: pass
 o = sqlite3.connect(db)
 ic = o.execute("pragma integrity_check").fetchall()
 if ic != [("ok",)]: bad += 1; print("INTEGRITY", ic[:4])
