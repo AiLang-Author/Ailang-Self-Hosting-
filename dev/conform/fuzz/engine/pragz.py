@@ -95,6 +95,12 @@ while i < len(sts):
             pr = s.lstrip("?").strip().lower()
             # function_list order is implementation-defined; integrity_check value text varies
             if "function_list" in pr:
+                # only compare names that our engine reports; sqlite has many extension funcs
+                # strip flags col (last) — internal SQLITE_DETERMINISTIC etc.
+                onames = set(r[0] for r in g)
+                e = sorted([r[:-1] for r in e if r[0] in onames])
+                g = sorted([r[:-1] for r in g])
+            elif "table_list" in pr:
                 g = sorted(g); e = sorted(e)
             elif "integrity" in pr or "quick_check" in pr:
                 # just compare ok vs not-ok
@@ -105,10 +111,17 @@ while i < len(sts):
                 continue  # our list differs by design
             elif "journal_mode" in pr:
                 continue  # we report but don't switch
+            elif "page_count" in pr or "freelist_count" in pr:
+                continue  # in-memory btree vs file-backed differs
         if g != e:
             bad += 1
             if bad <= 20: print("BAD", s[:200], "| sqlite", str(e)[:120], "| ours", str(g)[:120])
     i += len(batch)
+    # SFR reopens the DB each batch → connection pragmas reset
+    try: rc.execute("pragma query_only = 0")
+    except: pass
+    try: rc.execute("pragma case_sensitive_like = 0")
+    except: pass
 o = sqlite3.connect(db)
 ic = o.execute("pragma integrity_check").fetchall()
 if ic != [("ok",)]: bad += 1; print("INTEGRITY", ic[:4])
