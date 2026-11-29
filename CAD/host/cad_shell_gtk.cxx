@@ -25,7 +25,7 @@
 static char g_dir[512];
 static char path_meta[600], path_frame[600], path_gen[600], path_cmd[600];
 static char path_status[600], path_tool[600], path_hud[600], path_path[600];
-static char path_tools[600], path_cam[600], path_cmds[600], path_tree[600];
+static char path_tools[600], path_cmds[600], path_tree[600];
 static char path_hist[600], path_dimhud[600], path_parts[600];
 static char path_notice[600];
 
@@ -41,7 +41,6 @@ static void paths_init(const char *dir) {
     snprintf(path_hud, sizeof path_hud, "%s/hud.txt", dir);
     snprintf(path_path, sizeof path_path, "%s/path.txt", dir);
     snprintf(path_tools, sizeof path_tools, "%s/tools.json", dir);
-    snprintf(path_cam, sizeof path_cam, "%s/cam.txt", dir);
     snprintf(path_cmds, sizeof path_cmds, "%s/cmds.txt", dir);
     snprintf(path_tree, sizeof path_tree, "%s/tree.txt", dir);
     snprintf(path_hist, sizeof path_hist, "%s/hist.txt", dir);
@@ -177,8 +176,6 @@ struct App {
     GtkWidget *hud_bar;
     GtkWidget *mode_lbl;
     GtkNotebook *ribbon;
-    GtkWidget *cube;
-    GtkWidget *cube_host;
     GtkWidget *treev;
     GtkWidget *navhdr;
     GtkWidget *fold_btn;
@@ -210,17 +207,15 @@ struct App {
     struct timespec down_ts;
     char hud_line[256];
     char status_line[256];
-    double cam_yaw, cam_pitch;
-    int cam_zoom_c;
-    int cube_hover;
-    int cube_drag, cube_moved;
-    int cube_lx, cube_ly;
-    int cube_move;
-    int cube_mt, cube_me;
     char dimbuf[40];
     int dimn;
     int dim_kind;
     int dim_sel; /* 1 = current value selected; next digit replaces */
+    int ang_axis; /* 0 X, 1 Y, 2 Z while the angle card is open */
+    int ang_field; /* 0 = axis row, 1 = degrees row */
+    int ang_src; /* 0 letter, 1 axis, 2 edge, 3 point — kernel hud word */
+    int ang_hold; /* 1 after plane_angpick until the hud text changes */
+    int ang_hold_gen;
     char dimhud[128];
     int hud_blink;
     int hud_idle;
@@ -770,6 +765,11 @@ static void on_opac(GtkRange *r, gpointer) {
 
 static void on_plane_angle(GtkButton *, gpointer) {
     G.dim_kind = 2;
+    G.ang_axis = 0;
+    G.ang_field = 1;
+    G.ang_src = 0;
+    G.ang_hold = 0;
+    G.ang_hold_gen = 0;
     G.dimn = 0;
     G.dimbuf[0] = 0;
     G.dim_sel = 0;
@@ -899,6 +899,15 @@ static void show_timeline(void) {
 static void on_tree_edit(GtkMenuItem *, gpointer) {
     if (G.tree_edit_cmd[0]) write_cmd(G.tree_edit_cmd);
 }
+static void on_tree_eye(GtkMenuItem *, gpointer) {
+    char kind = 0;
+    int id = 0;
+    if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2 && kind == 'N') {
+        char cmd[40];
+        snprintf(cmd, sizeof cmd, "peye %d", id);
+        write_cmd(cmd);
+    }
+}
 static void on_tree_name(GtkMenuItem *, gpointer) {
     char kind = 0;
     int id = 0;
@@ -930,7 +939,8 @@ static void on_tree_fdel(GtkMenuItem *, gpointer) {
     int id = 0;
     if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2) {
         char cmd[40];
-        snprintf(cmd, sizeof cmd, "fdel %d", id);
+        if (kind == 'N') snprintf(cmd, sizeof cmd, "pdel %d", id);
+        else snprintf(cmd, sizeof cmd, "fdel %d", id);
         write_cmd(cmd);
         return;
     }
@@ -939,13 +949,22 @@ static void on_tree_fdel(GtkMenuItem *, gpointer) {
 
 static void popup_tree_menu(GdkEventButton *e) {
     GtkWidget *m = gtk_menu_new();
+    char kind = 0;
+    int id = 0;
+    if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2 && kind == 'N') {
+        GtkWidget *eye = gtk_menu_item_new_with_label("Show / Hide plane");
+        g_signal_connect(eye, "activate", G_CALLBACK(on_tree_eye), NULL);
+        gtk_menu_shell_append(GTK_MENU_SHELL(m), eye);
+    }
     const char *labs[] = {"Edit / Modify", "Name…", "Delete feature", "Back", "Forward", "Timeline", NULL};
     void (*fns[])(GtkMenuItem *, gpointer) = {
         on_tree_edit, on_tree_name, on_tree_fdel, on_tree_back, on_tree_fwd, on_tree_timeline
     };
     int i;
     for (i = 0; labs[i]; i++) {
-        GtkWidget *it = gtk_menu_item_new_with_label(labs[i]);
+        const char *lab = labs[i];
+        if (i == 2 && kind == 'N') lab = "Delete plane";
+        GtkWidget *it = gtk_menu_item_new_with_label(lab);
         g_signal_connect(it, "activate", G_CALLBACK(fns[i]), NULL);
         gtk_menu_shell_append(GTK_MENU_SHELL(m), it);
     }
@@ -975,8 +994,10 @@ static void dim_label_unit(const char *kind, const char *key,
         if (kind[0] == 'C' && kind[1] == 'H') { *lab = "Distance"; *unit = "mm"; }
         else { *lab = "Diameter"; *unit = "mm"; }
     }
+    else if (key[0] == 'A' && key[1] == 'X') { *lab = "Axis"; *unit = ""; }
     else if (key[0] == 'A') { *lab = "Angle"; *unit = "deg"; }
     else if (key[0] == 'R') { *lab = "Radius"; *unit = "mm"; }
+    else if (key[0] == 'S' && key[1] == 'O') { *lab = "Source"; *unit = ""; }
     else if (key[0] == 'S' && key[1] == 'E') { *lab = "Pick"; *unit = ""; }
     else if (key[0] == 'W') { *lab = "Width"; *unit = "mm"; }
     else if (key[0] == 'H') { *lab = "Height"; *unit = "mm"; }
@@ -1039,11 +1060,27 @@ static void draw_edit_hud(cairo_t *cr, GtkAllocation *al) {
         card.n = 1;
         parsed = 1;
     } else if (G.dim_kind == 2) {
+        const char *ax = "X";
+        if (G.ang_axis == 1) ax = "Y";
+        else if (G.ang_axis == 2) ax = "Z";
         snprintf(card.kind, sizeof card.kind, "ANGLE");
-        snprintf(card.f[0].key, sizeof card.f[0].key, "A");
-        snprintf(card.f[0].val, sizeof card.f[0].val, "%s", G.dimbuf[0] ? G.dimbuf : "");
-        card.f[0].active = 1;
-        card.n = 1;
+        snprintf(card.f[0].key, sizeof card.f[0].key, "AX");
+        snprintf(card.f[0].val, sizeof card.f[0].val, "%s", ax);
+        card.f[0].active = G.ang_field == 0;
+        snprintf(card.f[1].key, sizeof card.f[1].key, "A");
+        snprintf(card.f[1].val, sizeof card.f[1].val, "%s", G.dimbuf[0] ? G.dimbuf : "0");
+        card.f[1].active = G.ang_field != 0;
+        {
+            const char *srcw = "letter";
+            if (G.ang_hold && G.ang_src == 0) srcw = "pick";
+            else if (G.ang_src == 1) srcw = "axis";
+            else if (G.ang_src == 2) srcw = "edge";
+            else if (G.ang_src == 3) srcw = "point";
+            snprintf(card.f[2].key, sizeof card.f[2].key, "SO");
+            snprintf(card.f[2].val, sizeof card.f[2].val, "%s", srcw);
+            card.f[2].active = 0;
+        }
+        card.n = 3;
         parsed = 1;
     } else if (G.dimhud[0]) {
         parsed = parse_dimhud(G.dimhud, &card);
@@ -1165,7 +1202,10 @@ static void draw_edit_hud(cairo_t *cr, GtkAllocation *al) {
     cairo_set_font_size(cr, 11);
     cairo_set_source_rgb(cr, 0.55, 0.60, 0.66);
     cairo_move_to(cr, x + pad, y + card_h - pad + 2);
-    cairo_show_text(cr, "Tab next   arrows change   Enter apply");
+    if (G.dim_kind == 2)
+        cairo_show_text(cr, "click axis, edge, or point    Enter apply");
+    else
+        cairo_show_text(cr, "Tab next   arrows change   Enter apply");
 }
 
 static const char *k_help_fallback =
@@ -1187,7 +1227,8 @@ static const char *k_help_fallback =
     "The solid stays on screen in Sketch. On Face looks at that plane.\n"
     "Project (Sketch tab / pie) shows dashed face edges + gold anchors.\n"
     "Construct: Pick Plane / From Face / Origin / Through 3pt, then Offset\n"
-    "or Angle. Sketch on Plane, then click that plane or its tree row.\n"
+    "or Angle. On Angle, click an axis, an edge, or a point. Source names it.\n"
+    "Sketch on Plane, then click that plane or its tree row.\n"
     "Solid tab: On Face or Profiles → Pad.\n"
     "Work tree names sketches; timeline at the bottom is undo/redo.\n"
     "\n"
@@ -1601,6 +1642,22 @@ static int pie_activate(int slice) {
     return 1;
 }
 
+/* Angle card is drawn in the drawing-area allocation, not in frame pixels. */
+static int ang_card_hit(int wx, int wy) {
+    GtkAllocation al;
+    const int pad = 14, row_h = 30, title_h = 26, hint_h = 22, card_w = 292;
+    int n = 3;
+    int card_h, x, y;
+    if (G.dim_kind != 2 || !G.da) return 0;
+    gtk_widget_get_allocation(G.da, &al);
+    card_h = pad + title_h + n * row_h + hint_h + pad;
+    x = 20;
+    y = al.height - card_h - 20;
+    if (y < 12) y = 12;
+    if (wx < x || wy < y || wx >= x + card_w || wy >= y + card_h) return 0;
+    return 1;
+}
+
 static gboolean on_button(GtkWidget *, GdkEventButton *e, gpointer) {
     int fx = (int)e->x - G.ox;
     int fy = (int)e->y - G.oy;
@@ -1677,6 +1734,10 @@ static gboolean on_button(GtkWidget *, GdkEventButton *e, gpointer) {
         return TRUE;
     }
     if (e->type == GDK_BUTTON_PRESS && e->button == 1) {
+        if (ang_card_hit((int)e->x, (int)e->y)) {
+            gtk_widget_queue_draw(G.da);
+            return TRUE;
+        }
         G.dragging = 1;
         G.moved = 0;
         G.pan_mode = 0;
@@ -1723,10 +1784,19 @@ static gboolean on_button(GtkWidget *, GdkEventButton *e, gpointer) {
                 if (G.fw > 0 && G.fh > 0 && G.down_fx >= 0 && G.down_fy >= 0 &&
                     G.down_fx < G.fw && G.down_fy < G.fh) {
                     char cmd[64];
-                    int sh = click_multi_mask(e->state);
-                    if (G.click_sh) sh = 1;
-                    snprintf(cmd, sizeof cmd, "click %d %d %d", G.down_fx, G.down_fy, sh);
-                    write_cmd(cmd);
+                    if (G.dim_kind == 2) {
+                        G.ang_hold = 1;
+                        G.ang_hold_gen = G.last_gen;
+                        snprintf(cmd, sizeof cmd, "plane_angpick %d %d",
+                                 G.down_fx, G.down_fy);
+                        write_cmd(cmd);
+                    } else {
+                        int sh = click_multi_mask(e->state);
+                        if (G.click_sh) sh = 1;
+                        snprintf(cmd, sizeof cmd, "click %d %d %d",
+                                 G.down_fx, G.down_fy, sh);
+                        write_cmd(cmd);
+                    }
                 }
             }
         }
@@ -1837,11 +1907,33 @@ static int hud_active(void) {
     return G.dimhud[0] || G.dim_kind != 0 || G.dimn > 0 || G.dim_sel;
 }
 
+static void hud_ang_live(void) {
+    if (G.dim_kind != 2) return;
+    char cmd[64];
+    /* A custom hinge stays. plane_anglive would drop it back to a letter. */
+    if (G.ang_src != 0 || G.ang_hold) {
+        snprintf(cmd, sizeof cmd, "plane_angdeg %s",
+                 G.dimbuf[0] ? G.dimbuf : "0");
+    } else {
+        const char *ax = "X";
+        if (G.ang_axis == 1) ax = "Y";
+        else if (G.ang_axis == 2) ax = "Z";
+        snprintf(cmd, sizeof cmd, "plane_anglive %s %s",
+                 G.dimbuf[0] ? G.dimbuf : "0", ax);
+    }
+    write_cmd(cmd);
+}
+
 static void hud_clear_typein(void) {
     G.dimn = 0;
     G.dimbuf[0] = 0;
     G.dim_sel = 0;
     G.dim_kind = 0;
+    G.ang_axis = 0;
+    G.ang_field = 0;
+    G.ang_src = 0;
+    G.ang_hold = 0;
+    G.ang_hold_gen = 0;
     G.hud_idle = 0;
 }
 
@@ -1909,8 +2001,20 @@ static void hud_commit(void) {
     cmd[0] = 0;
     if (G.dim_kind == 1)
         snprintf(cmd, sizeof cmd, "plane_off %s", G.dimbuf[0] ? G.dimbuf : "20");
-    else if (G.dim_kind == 2)
-        snprintf(cmd, sizeof cmd, "plane_ang %s", G.dimbuf[0] ? G.dimbuf : "45");
+    else if (G.dim_kind == 2) {
+        const char *deg = G.dimbuf[0] ? G.dimbuf : "0";
+        if (G.ang_src != 0 || G.ang_hold) {
+            snprintf(cmd, sizeof cmd, "plane_angdeg %s", deg);
+            write_cmd(cmd);
+            write_cmd("plane_angcommit");
+            cmd[0] = 0;
+        } else {
+            const char *ax = "X";
+            if (G.ang_axis == 1) ax = "Y";
+            else if (G.ang_axis == 2) ax = "Z";
+            snprintf(cmd, sizeof cmd, "plane_ang %s %s", deg, ax);
+        }
+    }
     else if (G.dimbuf[0] == 'n' || G.dimbuf[0] == 'N')
         snprintf(cmd, sizeof cmd, "nsides %s", G.dimbuf + 1);
     else if (G.dimbuf[0] == 's' || G.dimbuf[0] == 'S')
@@ -1990,6 +2094,41 @@ static gboolean hud_handle_key(GdkEventKey *e) {
         hud_commit();
         return TRUE;
     }
+    if (G.dim_kind == 2) {
+        if (kv == GDK_KEY_ISO_Left_Tab || kv == GDK_KEY_Tab
+            || kv == GDK_KEY_Up || kv == GDK_KEY_KP_Up
+            || kv == GDK_KEY_Down || kv == GDK_KEY_KP_Down) {
+            G.ang_field = G.ang_field ? 0 : 1;
+            gtk_widget_queue_draw(G.da);
+            return TRUE;
+        }
+        if (G.ang_field == 0
+            && (kv == GDK_KEY_Left || kv == GDK_KEY_KP_Left
+                || kv == GDK_KEY_Right || kv == GDK_KEY_KP_Right)) {
+            if (kv == GDK_KEY_Left || kv == GDK_KEY_KP_Left)
+                G.ang_axis = (G.ang_axis + 2) % 3;
+            else
+                G.ang_axis = (G.ang_axis + 1) % 3;
+            G.ang_src = 0;
+            G.ang_hold = 0;
+            hud_ang_live();
+            gtk_widget_queue_draw(G.da);
+            return TRUE;
+        }
+        if (G.ang_field == 0
+            && (kv == GDK_KEY_x || kv == GDK_KEY_X
+                || kv == GDK_KEY_y || kv == GDK_KEY_Y
+                || kv == GDK_KEY_z || kv == GDK_KEY_Z)) {
+            if (kv == GDK_KEY_y || kv == GDK_KEY_Y) G.ang_axis = 1;
+            else if (kv == GDK_KEY_z || kv == GDK_KEY_Z) G.ang_axis = 2;
+            else G.ang_axis = 0;
+            G.ang_src = 0;
+            G.ang_hold = 0;
+            hud_ang_live();
+            gtk_widget_queue_draw(G.da);
+            return TRUE;
+        }
+    }
     if (G.dimhud[0]) {
         if (kv == GDK_KEY_ISO_Left_Tab || (kv == GDK_KEY_Tab && st)) {
             hud_nav("hstab");
@@ -2025,6 +2164,7 @@ static gboolean hud_handle_key(GdkEventKey *e) {
             G.dimbuf[--G.dimn] = 0;
         }
         G.hud_idle = 0;
+        hud_ang_live();
         gtk_widget_queue_draw(G.da);
         return TRUE;
     }
@@ -2044,11 +2184,13 @@ static gboolean hud_handle_key(GdkEventKey *e) {
             G.dimbuf[0] = 0;
             G.dim_sel = 0;
         }
+        if (G.dim_kind == 2) G.ang_field = 1;
         if (G.dimn < 16) {
             G.dimbuf[G.dimn++] = (char)dig;
             G.dimbuf[G.dimn] = 0;
         }
         G.hud_idle = 0;
+        hud_ang_live();
         gtk_widget_queue_draw(G.da);
         return TRUE;
     }
@@ -2062,6 +2204,7 @@ static gboolean hud_handle_key(GdkEventKey *e) {
             G.dimbuf[G.dimn++] = '.';
             G.dimbuf[G.dimn] = 0;
             G.hud_idle = 0;
+            hud_ang_live();
             gtk_widget_queue_draw(G.da);
         }
         return TRUE;
@@ -2072,6 +2215,7 @@ static gboolean hud_handle_key(GdkEventKey *e) {
         G.dimn = 1;
         G.dim_sel = 0;
         G.hud_idle = 0;
+        hud_ang_live();
         gtk_widget_queue_draw(G.da);
         return TRUE;
     }
@@ -2182,6 +2326,21 @@ static int load_frame(void) {
     return 0;
 }
 
+/* Hud words are " edge", " point", " axis", " letter" after " ANG ".
+ * A text change is the kernel's answer. gen.txt is written first and is not. */
+static void ang_note_src(const char *hud) {
+    const char *p;
+    if (G.dim_kind != 2 || !hud) return;
+    p = strstr(hud, " ANG ");
+    if (!p) return;
+    if (strstr(p, " edge")) G.ang_src = 2;
+    else if (strstr(p, " point")) G.ang_src = 3;
+    else if (strstr(p, " axis")) G.ang_src = 1;
+    else if (strstr(p, " letter")) G.ang_src = 0;
+    else return;
+    G.ang_hold = 0;
+}
+
 static gboolean poll_tick(gpointer) {
     if (G.pend_hover) {
         char cmd[64];
@@ -2229,6 +2388,7 @@ static gboolean poll_tick(gpointer) {
     if (strcmp(hud, G.hud_line) != 0) {
         snprintf(G.hud_line, sizeof G.hud_line, "%s", hud);
         if (G.hud_bar) label_set_safe(G.hud_bar, hud[0] ? hud : " ");
+        ang_note_src(hud);
         gtk_widget_queue_draw(G.da);
     }
     {
@@ -2256,22 +2416,6 @@ static gboolean poll_tick(gpointer) {
     if (G.mode_lbl) {
         gtk_label_set_text(GTK_LABEL(G.mode_lbl),
                            mode == 1 ? "  SKETCH MODE  " : "  3D MODEL MODE  ");
-    }
-    {
-        char cb[80];
-        read_line_file(path_cam, cb, sizeof cb);
-        int ym = 0, pm = 0, zc = 100;
-        if (cb[0] && sscanf(cb, "%d %d %d", &ym, &pm, &zc) >= 2) {
-            double ny = ym * (M_PI / 180000.0);
-            double np = pm * (M_PI / 180000.0);
-            if (fabs(ny - G.cam_yaw) > 1e-5 || fabs(np - G.cam_pitch) > 1e-5 ||
-                zc != G.cam_zoom_c) {
-                G.cam_yaw = ny;
-                G.cam_pitch = np;
-                G.cam_zoom_c = zc;
-                if (G.cube) gtk_widget_queue_draw(G.cube);
-            }
-        }
     }
     load_tree();
     load_hist();
@@ -2385,283 +2529,6 @@ static void on_import(GtkWidget *, gpointer) {
         }
     }
     gtk_widget_destroy(dlg);
-}
-
-/* ---------- view cube (host chrome; kernel owns camera) ---------- */
-
-typedef struct { double x, y, z; } CubeV;
-
-static void cube_basis(double yaw, double pitch, CubeV *r, CubeV *u, CubeV *c) {
-    double cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch);
-    c->x = cp * sy;
-    c->y = cp * cy;
-    c->z = sp;
-    r->x = -c->y;
-    r->y = c->x;
-    r->z = 0;
-    double rl = hypot(r->x, r->y);
-    if (rl < 1e-9) {
-        r->x = 1;
-        r->y = 0;
-        rl = 1;
-    }
-    r->x /= rl;
-    r->y /= rl;
-    u->x = c->y * r->z - c->z * r->y;
-    u->y = c->z * r->x - c->x * r->z;
-    u->z = c->x * r->y - c->y * r->x;
-}
-
-static void cube_proj(CubeV p, CubeV r, CubeV u, double *sx, double *sy) {
-    *sx = p.x * r.x + p.y * r.y + p.z * r.z;
-    *sy = p.x * u.x + p.y * u.y + p.z * u.z;
-}
-
-typedef struct {
-    CubeV n;
-    CubeV v[4];
-    const char *lab;
-    const char *cmd;
-    double rgb[3];
-    double depth;
-    int vis;
-} CubeFace;
-
-static void cube_faces(CubeFace *f) {
-    /* +X right, -X left, +Y front, -Y back, +Z top, -Z bottom — matches CAD.View */
-    static const CubeFace src[6] = {
-        {{1, 0, 0}, {{1, -1, -1}, {1, 1, -1}, {1, 1, 1}, {1, -1, 1}}, "RIGHT", "view4", {0.28, 0.62, 0.42}, 0, 0},
-        {{-1, 0, 0}, {{-1, 1, -1}, {-1, -1, -1}, {-1, -1, 1}, {-1, 1, 1}}, "LEFT", "view5", {0.28, 0.62, 0.42}, 0, 0},
-        {{0, 1, 0}, {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}}, "FRONT", "view2", {0.78, 0.38, 0.30}, 0, 0},
-        {{0, -1, 0}, {{1, -1, -1}, {-1, -1, -1}, {-1, -1, 1}, {1, -1, 1}}, "BACK", "view6", {0.78, 0.38, 0.30}, 0, 0},
-        {{0, 0, 1}, {{-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}}, "TOP", "view1", {0.30, 0.50, 0.78}, 0, 0},
-        {{0, 0, -1}, {{-1, 1, -1}, {1, 1, -1}, {1, -1, -1}, {-1, -1, -1}}, "BOTTOM", "view7", {0.30, 0.50, 0.78}, 0, 0},
-    };
-    memcpy(f, src, sizeof src);
-}
-
-static int cube_in_quad(double px, double py, double *xs, double *ys) {
-    int i, c = 0;
-    for (i = 0; i < 4; i++) {
-        int j = (i + 1) & 3;
-        double y0 = ys[i], y1 = ys[j];
-        if ((y0 > py) == (y1 > py)) continue;
-        double t = (py - y0) / (y1 - y0);
-        if (px < xs[i] + t * (xs[j] - xs[i])) c = !c;
-    }
-    return c;
-}
-
-static void cube_layout(CubeFace *f, CubeV r, CubeV u, CubeV c, double cx, double cy, double sc) {
-    int i, k;
-    cube_faces(f);
-    for (i = 0; i < 6; i++) {
-        double nd = f[i].n.x * c.x + f[i].n.y * c.y + f[i].n.z * c.z;
-        f[i].vis = nd > 0.04;
-        CubeV mid = {0, 0, 0};
-        for (k = 0; k < 4; k++) {
-            mid.x += f[i].v[k].x;
-            mid.y += f[i].v[k].y;
-            mid.z += f[i].v[k].z;
-        }
-        mid.x *= 0.25;
-        mid.y *= 0.25;
-        mid.z *= 0.25;
-        f[i].depth = mid.x * c.x + mid.y * c.y + mid.z * c.z;
-        (void)r;
-        (void)u;
-        (void)cx;
-        (void)cy;
-        (void)sc;
-    }
-}
-
-static void cube_face_xy(const CubeFace *f, CubeV r, CubeV u, double cx, double cy, double sc,
-                         double *xs, double *ys) {
-    int k;
-    for (k = 0; k < 4; k++) {
-        double sx, sy;
-        cube_proj(f->v[k], r, u, &sx, &sy);
-        xs[k] = cx + sx * sc;
-        ys[k] = cy - sy * sc;
-    }
-}
-
-static int cube_hit_face(double px, double py) {
-    CubeV r, u, c;
-    CubeFace f[6];
-    cube_basis(G.cam_yaw, G.cam_pitch, &r, &u, &c);
-    cube_layout(f, r, u, c, 0, 0, 0);
-    int best = -1;
-    double bd = -1e9;
-    int i;
-    for (i = 0; i < 6; i++) {
-        if (!f[i].vis) continue;
-        double xs[4], ys[4];
-        cube_face_xy(&f[i], r, u, 68.0, 64.0, 44.0, xs, ys);
-        if (cube_in_quad(px, py, xs, ys) && f[i].depth > bd) {
-            bd = f[i].depth;
-            best = i;
-        }
-    }
-    return best;
-}
-
-static gboolean on_cube_draw(GtkWidget *w, cairo_t *cr, gpointer) {
-    GtkAllocation al;
-    gtk_widget_get_allocation(w, &al);
-    double cx = al.width * 0.5;
-    double cy = al.height * 0.5 - 6;
-    double sc = 44.0;
-
-    cairo_set_source_rgba(cr, 0.09, 0.10, 0.13, 0.55);
-    cairo_arc(cr, cx, cy, 62, 0, 2 * M_PI);
-    cairo_fill(cr);
-
-    CubeV r, u, c;
-    CubeFace f[6];
-    cube_basis(G.cam_yaw, G.cam_pitch, &r, &u, &c);
-    cube_layout(f, r, u, c, cx, cy, sc);
-
-    int order[6] = {0, 1, 2, 3, 4, 5};
-    int a, b;
-    for (a = 0; a < 5; a++) {
-        for (b = a + 1; b < 6; b++) {
-            if (f[order[a]].depth > f[order[b]].depth) {
-                int t = order[a];
-                order[a] = order[b];
-                order[b] = t;
-            }
-        }
-    }
-
-    int i;
-    for (i = 0; i < 6; i++) {
-        CubeFace *fa = &f[order[i]];
-        if (!fa->vis) continue;
-        double xs[4], ys[4];
-        cube_face_xy(fa, r, u, cx, cy, sc, xs, ys);
-        cairo_move_to(cr, xs[0], ys[0]);
-        cairo_line_to(cr, xs[1], ys[1]);
-        cairo_line_to(cr, xs[2], ys[2]);
-        cairo_line_to(cr, xs[3], ys[3]);
-        cairo_close_path(cr);
-        double br = 1.0;
-        if (G.cube_hover == order[i]) br = 1.18;
-        cairo_set_source_rgb(cr, fa->rgb[0] * br, fa->rgb[1] * br, fa->rgb[2] * br);
-        cairo_fill_preserve(cr);
-        cairo_set_source_rgb(cr, 0.92, 0.94, 0.97);
-        cairo_set_line_width(cr, 1.4);
-        cairo_stroke(cr);
-        double mx = 0, my = 0;
-        int k;
-        for (k = 0; k < 4; k++) {
-            mx += xs[k];
-            my += ys[k];
-        }
-        mx *= 0.25;
-        my *= 0.25;
-        cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 10);
-        cairo_text_extents_t te;
-        cairo_text_extents(cr, fa->lab, &te);
-        cairo_set_source_rgb(cr, 0.97, 0.98, 1.0);
-        cairo_move_to(cr, mx - te.width * 0.5, my + te.height * 0.35);
-        cairo_show_text(cr, fa->lab);
-    }
-
-    /* ISO chip */
-    cairo_set_source_rgb(cr, 0.18, 0.20, 0.26);
-    cairo_rectangle(cr, cx - 16, al.height - 18, 32, 14);
-    cairo_fill(cr);
-    cairo_set_source_rgb(cr, 0.85, 0.90, 1.0);
-    cairo_set_font_size(cr, 9);
-    cairo_text_extents_t te;
-    cairo_text_extents(cr, "ISO", &te);
-    cairo_move_to(cr, cx - te.width * 0.5, al.height - 7);
-    cairo_show_text(cr, "ISO");
-    return FALSE;
-}
-
-static gboolean on_cube_button(GtkWidget *, GdkEventButton *e, gpointer) {
-    if (e->type == GDK_BUTTON_PRESS && e->button == 3) {
-        G.cube_move = 1;
-        G.cube_lx = (int)e->x_root;
-        G.cube_ly = (int)e->y_root;
-        return TRUE;
-    }
-    if (e->type == GDK_BUTTON_RELEASE && e->button == 3) {
-        G.cube_move = 0;
-        return TRUE;
-    }
-    if (e->type == GDK_BUTTON_PRESS && e->button == 1) {
-        G.cube_drag = 1;
-        G.cube_moved = 0;
-        G.cube_lx = (int)e->x;
-        G.cube_ly = (int)e->y;
-        return TRUE;
-    }
-    if (e->type == GDK_BUTTON_RELEASE && e->button == 1) {
-        G.cube_drag = 0;
-        if (!G.cube_moved) {
-            GtkAllocation al;
-            gtk_widget_get_allocation(G.cube, &al);
-            if (e->y > al.height - 20) {
-                write_cmd("iso");
-            } else {
-                int hit = cube_hit_face(e->x, e->y);
-                CubeFace f[6];
-                cube_faces(f);
-                if (hit >= 0) write_cmd(f[hit].cmd);
-                else write_cmd("iso");
-            }
-        }
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static gboolean on_cube_motion(GtkWidget *, GdkEventMotion *e, gpointer) {
-    if (G.cube_move && (e->state & GDK_BUTTON3_MASK) && G.cube_host) {
-        int dx = (int)e->x_root - G.cube_lx;
-        int dy = (int)e->y_root - G.cube_ly;
-        G.cube_lx = (int)e->x_root;
-        G.cube_ly = (int)e->y_root;
-        G.cube_me -= dx;
-        G.cube_mt += dy;
-        if (G.cube_me < 0) G.cube_me = 0;
-        if (G.cube_mt < 0) G.cube_mt = 0;
-        if (G.cube_me > 800) G.cube_me = 800;
-        if (G.cube_mt > 600) G.cube_mt = 600;
-        gtk_widget_set_margin_end(G.cube_host, G.cube_me);
-        gtk_widget_set_margin_top(G.cube_host, G.cube_mt);
-        return TRUE;
-    }
-    if (G.cube_drag && (e->state & GDK_BUTTON1_MASK)) {
-        int dx = (int)e->x - G.cube_lx;
-        int dy = (int)e->y - G.cube_ly;
-        if (abs(dx) >= 2 || abs(dy) >= 2) G.cube_moved = 1;
-        if (dx || dy) {
-            char cmd[64];
-            snprintf(cmd, sizeof cmd, "orbit %d %d", dx, dy);
-            write_cmd(cmd);
-            G.cube_lx = (int)e->x;
-            G.cube_ly = (int)e->y;
-        }
-        return TRUE;
-    }
-    int h = cube_hit_face(e->x, e->y);
-    if (h != G.cube_hover) {
-        G.cube_hover = h;
-        if (G.cube) gtk_widget_queue_draw(G.cube);
-    }
-    return TRUE;
-}
-
-static gboolean on_cube_scroll(GtkWidget *, GdkEventScroll *e, gpointer) {
-    if (e->direction == GDK_SCROLL_UP) write_cmd("zoom 1");
-    else if (e->direction == GDK_SCROLL_DOWN) write_cmd("zoom -1");
-    return TRUE;
 }
 
 static void on_tree_row(GtkTreeView *, GtkTreePath *path, GtkTreeViewColumn *, gpointer);
@@ -2805,8 +2672,30 @@ static gboolean on_tree_btn(GtkWidget *w, GdkEventButton *e, gpointer) {
                                           &path, &col, NULL, NULL)) {
             GdkRectangle area;
             gtk_tree_view_get_cell_area(GTK_TREE_VIEW(w), path, col, &area);
-            if ((int)e->x >= area.x)
-                tree_send(GTK_TREE_VIEW(w), path, 0);
+            if ((int)e->x >= area.x) {
+                GtkTreeIter it;
+                gchar *cmd = NULL;
+                gchar *lab = NULL;
+                int eyed = 0;
+                if (gtk_tree_model_get_iter(GTK_TREE_MODEL(G.tstore), &it, path)) {
+                    gtk_tree_model_get(GTK_TREE_MODEL(G.tstore), &it, 0, &lab, 1, &cmd, -1);
+                    char k = 0;
+                    int id = 0;
+                    if (cmd && sscanf(cmd, "tree %c %d", &k, &id) == 2 && k == 'N') {
+                        int zone = 18;
+                        if (lab && lab[0] == '*') zone = 36;
+                        if ((int)e->x < area.x + zone) {
+                            char out[40];
+                            snprintf(out, sizeof out, "peye %d", id);
+                            write_cmd(out);
+                            eyed = 1;
+                        }
+                    }
+                }
+                g_free(cmd);
+                g_free(lab);
+                if (!eyed) tree_send(GTK_TREE_VIEW(w), path, 0);
+            }
             gtk_tree_path_free(path);
         }
     }
@@ -3222,9 +3111,6 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(side), scr, TRUE, TRUE, 0);
     gtk_paned_pack1(GTK_PANED(work), side, FALSE, FALSE);
 
-    GtkWidget *ov = gtk_overlay_new();
-    gtk_paned_pack2(GTK_PANED(work), ov, TRUE, FALSE);
-    gtk_paned_set_position(GTK_PANED(work), 248);
     G.da = gtk_drawing_area_new();
     gtk_widget_set_hexpand(G.da, TRUE);
     gtk_widget_set_vexpand(G.da, TRUE);
@@ -3239,28 +3125,8 @@ int main(int argc, char **argv) {
     g_signal_connect(G.da, "button-release-event", G_CALLBACK(on_button), NULL);
     g_signal_connect(G.da, "motion-notify-event", G_CALLBACK(on_motion), NULL);
     g_signal_connect(G.da, "scroll-event", G_CALLBACK(on_scroll), NULL);
-    gtk_container_add(GTK_CONTAINER(ov), G.da);
-
-    G.cube_mt = 10;
-    G.cube_me = 10;
-    G.cube_hover = -1;
-    G.cube_host = gtk_event_box_new();
-    gtk_widget_set_halign(G.cube_host, GTK_ALIGN_END);
-    gtk_widget_set_valign(G.cube_host, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(G.cube_host, G.cube_mt);
-    gtk_widget_set_margin_end(G.cube_host, G.cube_me);
-    G.cube = gtk_drawing_area_new();
-    gtk_widget_set_size_request(G.cube, 136, 152);
-    gtk_widget_add_events(G.cube,
-                          GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
-                              GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK);
-    g_signal_connect(G.cube, "draw", G_CALLBACK(on_cube_draw), NULL);
-    g_signal_connect(G.cube, "button-press-event", G_CALLBACK(on_cube_button), NULL);
-    g_signal_connect(G.cube, "button-release-event", G_CALLBACK(on_cube_button), NULL);
-    g_signal_connect(G.cube, "motion-notify-event", G_CALLBACK(on_cube_motion), NULL);
-    g_signal_connect(G.cube, "scroll-event", G_CALLBACK(on_cube_scroll), NULL);
-    gtk_container_add(GTK_CONTAINER(G.cube_host), G.cube);
-    gtk_overlay_add_overlay(GTK_OVERLAY(ov), G.cube_host);
+    gtk_paned_pack2(GTK_PANED(work), G.da, TRUE, FALSE);
+    gtk_paned_set_position(GTK_PANED(work), 248);
 
     /* global timeline — same hist.txt as the popout / tree Back-Forward */
     G.tl_dock = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
