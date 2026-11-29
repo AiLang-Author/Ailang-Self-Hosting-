@@ -8,7 +8,7 @@ AILANG provides a comprehensive set of string primitives built directly into the
 
 - Null-terminated byte sequences (`0x00` terminator)
 - UTF-8 compatible (byte-level operations; multibyte awareness is the caller's responsibility)
-- New strings: `StringConcat` / `NumberToString` use `Arena_Alloc` when the program imported Arena, otherwise `mmap` (tiny programs). Prefer `LibraryImport.Arena` + `Arena_Init` for real work.
+- **Arena requirement for allocating transforms:** `StringFromChar`, `StringSubstring` / `StringExtract`, `StringToUpper`, `StringToLower`, `StringTrim`, and 1-argument `StringCopy(src)` allocate via `Arena_Alloc` and **require `LibraryImport.Arena`** (plus `Arena_Init()` at startup). `StringConcat` and `NumberToString` use `Arena_Alloc` when `Arena` is imported, falling back to `mmap` in tiny programs without `Arena`.
 - Pointer-based: strings are addresses to character data
 
 ### Core Design Principles
@@ -127,33 +127,44 @@ last_char  = StringCharAt(text, 4)   // 111 ('o')
 
 Note: operates on bytes. Multibyte UTF-8 codepoints occupy multiple indices.
 
-### StringIndexOf
+### StringIndexOf (alias: `Strchr`)
 
-Finds the first occurrence of a substring or character starting at an optional position. Returns the absolute index from the start of the string, or `-1` if not found. SSE2-accelerated.
+Finds the first occurrence of a **single byte/character** (taken from the first byte of `char_str`) starting at index `0` or an optional `start_position`. Returns the absolute byte index from the start of `haystack`, or `-1` if not found. SSE2-accelerated (`PCMPEQB`).
+
+> **Important — Single-Character Search Only:** The compiler lowers `StringIndexOf` to an SSE2 byte scan on the **first byte** of `char_str` (`RDMEM_8(char_str, 0)`). Passing a multi-character string like `"World"` only searches for `'W'`! For multi-character **substring** search, use **`MemMem(hay, StringLength(hay), needle, StringLength(needle))`** (or case-insensitive `MemMemFold`).
 
 ```ailang
-position = StringIndexOf(haystack, needle)
-position = StringIndexOf(haystack, needle, start_position)
+position = StringIndexOf(haystack, char_str)
+position = StringIndexOf(haystack, char_str, start_position)
 ```
 
 ```ailang
-text         = "Hello World"
-world_pos    = StringIndexOf(text, "World")       // 6
-missing_pos  = StringIndexOf(text, "Missing")     // -1
-second_apple = StringIndexOf("apple apple", "apple", 1)  // 6
+text        = "Hello World"
+space_pos   = StringIndexOf(text, " ")            // 5
+missing_pos = StringIndexOf(text, "z")            // -1
+second_o    = StringIndexOf(text, "o", 5)         // 7
+
+// Multi-character substring search -> use MemMem:
+world_pos   = MemMem(text, StringLength(text), "World", 5)   // 6
 ```
 
 ### StringContains
 
-Returns `1` if the needle is found anywhere in the haystack, `0` otherwise. SSE2-accelerated.
+Returns `1` if the **first byte** of `char_str` appears in `haystack` (optionally starting at `start_position`), `0` otherwise. SSE2-accelerated wrapper around `StringIndexOf`.
+
+> **Important:** Like `StringIndexOf`, the built-in `StringContains` tests only the **first character** of `char_str` (e.g., `StringContains(email, "@")`). To test whether a full multi-character substring is present, check `GreaterEqual(MemMem(hay, StringLength(hay), sub, StringLength(sub)), 0)`.
 
 ```ailang
-result = StringContains(haystack, needle)
+result = StringContains(haystack, char_str)
 ```
 
 ```ailang
-is_error   = StringContains("Error: not found", "Error")    // 1
-is_warning = StringContains("Error: not found", "Warning")  // 0
+has_colon = StringContains("Error: not found", ":")          // 1
+has_at    = StringContains("Error: not found", "@")          // 0
+
+// Multi-character substring check:
+msg       = "Error: not found"
+is_error  = GreaterEqual(MemMem(msg, StringLength(msg), "Error", 5), 0)  // 1
 ```
 
 ---
@@ -232,12 +243,31 @@ copy       = StringCopy(source)
 dest_ptr   = StringCopy(dest, source)
 ```
 
-### StringReplace
+### StringReplace *(Not a Compiler Primitive)*
 
-Replaces the first occurrence of `old` with `new` in `string`. For full replacement of all occurrences, call iteratively or build a string library function.
+`StringReplace` is **not** implemented as a built-in compiler primitive in `./ailang.x` (calling `StringReplace(...)` directly is a compile error unless you define or import a helper). To replace a substring, locate it with `MemMem` and join the prefix, replacement, and suffix with `StringSubstring` and `StringConcat`:
 
 ```ailang
-result = StringReplace(string, old_substring, new_substring)
+// Replace first occurrence of old_sub in text (requires LibraryImport.Arena)
+Function.ReplaceFirst {
+    Input: text: Address
+    Input: old_sub: Address
+    Input: new_sub: Address
+    Output: Address
+    Body: {
+        t_len = StringLength(text)
+        o_len = StringLength(old_sub)
+        pos   = MemMem(text, t_len, old_sub, o_len)
+        IfCondition LessThan(pos, 0) ThenBlock: {
+            ReturnValue(text)
+        }
+        prefix    = StringSubstring(text, 0, pos)
+        rem_start = Add(pos, o_len)
+        suffix    = StringSubstring(text, rem_start, Subtract(t_len, rem_start))
+        head      = StringConcat(prefix, new_sub)
+        ReturnValue(StringConcat(head, suffix))
+    }
+}
 ```
 
 ---
@@ -263,7 +293,7 @@ message = StringConcat("Error ", n)  // "Error 404"
 
 ### StringToNumber
 
-Parses a decimal integer from a string. Skips leading whitespace, handles optional leading `+` or `-`. Stops at the first non-digit character. Returns `0` for non-numeric input. Integer only — no decimal point support.
+Parses an integer from a string. Skips leading whitespace, handles optional leading `+` or `-`, and supports both decimal and `0x`/`0X` hexadecimal prefixes. Stops at the first invalid digit character and returns `0` for non-numeric input. Integer only — no decimal point support.
 
 ```ailang
 result = StringToNumber(string)
@@ -272,7 +302,8 @@ result = StringToNumber(string)
 ```ailang
 age      = StringToNumber("25")       // 25
 negative = StringToNumber("-42")      // -42
-padded   = StringToNumber("  100 ")  // 100
+padded   = StringToNumber("  100 ")   // 100
+hex_val  = StringToNumber("0xFF")     // 255
 ```
 
 ---
@@ -283,18 +314,18 @@ These operate on raw memory regions rather than strings, but are available as pr
 
 ### MemorySet
 
-Fills `count` bytes at `dest` with `value`. Returns `count`.
+Fills `count` bytes at `dest` with `value` (low byte).
 
 ```ailang
-result = MemorySet(dest, value, count)
+MemorySet(dest, value, count)
 ```
 
 ### MemoryCopy
 
-Copies `count` bytes from `src` to `dest`. Returns `count`.
+Copies `count` bytes from `src` to `dest`. Returns `dest`.
 
 ```ailang
-result = MemoryCopy(dest, src, count)
+dest_ptr = MemoryCopy(dest, src, count)
 ```
 
 ### MemCompare
@@ -406,9 +437,10 @@ Function.ExtractCSVField {
 ### Key-Value Config Parsing
 
 ```ailang
+// Requires LibraryImport.Arrays (which also provides Arena)
 Function.ParseConfigLine {
     Input: line: Address
-    Output: Address   // Returns array [key, value] or empty on failure
+    Output: Address   // Returns Array [key, value] or 0 on skip/failure
     Body: {
         line = StringTrim(line)
 
@@ -426,9 +458,9 @@ Function.ParseConfigLine {
         value     = StringSubstring(line, val_start, val_len)
         value     = StringTrim(value)
 
-        pair = XArray.XCreate()
-        XArray.XPush(pair, key)
-        XArray.XPush(pair, value)
+        pair = Array.Create(2)
+        Array.Push(pair, key)
+        Array.Push(pair, value)
         ReturnValue(pair)
     }
 }

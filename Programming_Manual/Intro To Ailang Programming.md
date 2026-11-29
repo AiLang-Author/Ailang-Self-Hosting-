@@ -21,8 +21,8 @@ C lets you write `i++`, `*p++`, `a[i++]` — expressions with implicit side effe
 ```ailang
 // AILang — always explicit
 i = Add(i, 1)
-// or with compound assignment (coming)
-i += 1
+// or parenthesized infix:
+i = (i + 1)
 ```
 
 There is no `++`, no `--`, no `,` operator, no implicit type promotion, no implicit string-to-number coercion.
@@ -141,7 +141,7 @@ LibraryImport.Arena
 
 // 2. Global state pools
 FixedPool.AppConfig {
-    "port": Initialize=8080
+    "port": Initialize=8080, CanChange=True
 }
 
 // 3. Function and subroutine definitions
@@ -149,15 +149,17 @@ Function.Net.ParsePort {
     Input:  s: Address
     Output: Integer
     Body: {
-        ReturnValue(StringToInt(s))
+        ReturnValue(StringToNumber(s))
     }
 }
 
 // 4. Entry point
 SubRoutine.Main {
+    Arena_Init()
     port = Net.ParsePort("9000")
     AppConfig.port = port
     PrintNumber(AppConfig.port)
+    PrintMessage("\n")
 }
 
 // 5. Run the entry point
@@ -166,20 +168,20 @@ RunTask(Main)
 
 `RunTask(Main)` at the bottom is the program entry. There is no implicit `main()`.
 
-That `RunTask` is the only executable statement allowed at file scope, and only in the main source file. Everything else at the top of a file must be a declaration: `LibraryImport`, pools, `Function`, `SubRoutine`, loop actors, macros. Assignments, `PrintMessage`, `IfCondition`, and other statements at file scope are compiled onto `_start` with no stack frame and crash. Library files must not contain `RunTask` at all — imported sources are concatenated into the consumer, so a library `RunTask` becomes every importer's startup. Put driver logic in `SubRoutine.Main`.
+That `RunTask` is the only executable statement allowed at file scope, and only in the main source file. Everything else at the top of a file must be a declaration: `LibraryImport`, `Import`, pools (`FixedPool`, `LinkagePool`), `Function`, `InlineFunction`, `SubRoutine`, or `Debug`. Assignments, `PrintMessage`, `IfCondition`, and other statements at file scope are rejected as semantic errors (they would execute in `_start` with no stack frame). Library files must not contain `RunTask` at all — imported sources are concatenated into the consumer, so a library `RunTask` becomes every importer's startup. Put driver logic in `SubRoutine.Main`.
 
 ---
 
 ## Type System
 
-AILang has two primitive types:
+AILang values occupy 64-bit registers with two primary runtime representations:
 
 | Type | Size | Description |
 |------|------|-------------|
-| `Integer` | 64-bit signed | All integers. -2⁶³ to 2⁶³-1 |
-| `Address` | 64-bit unsigned | Pointer / memory address |
+| `Integer` | 64-bit signed | All integers (`Int64`), -2⁶³ to 2⁶³-1 |
+| `Address` | 64-bit unsigned | Pointer / memory address (`Null` = `0`) |
 
-Strings are `Address` values pointing to NUL-terminated byte sequences. There is no separate string type. Booleans are `Integer` — `1` is true, `0` is false. There is no `bool`, no `true`, no `false` keyword.
+Strings (`Text`) are `Address` values pointing to NUL-terminated byte sequences. Booleans (`Boolean`) are 64-bit `Integer` values at runtime — `1` (`True`) is true, `0` (`False`) is false (note: capitalized `True`, `False`, `Null`, `Boolean`, and `Text` are keywords; lowercase `bool`, `true`, and `false` are not).
 
 ---
 
@@ -216,10 +218,11 @@ Branch strategy {
     Case 0: { PrintMessage("empty") }
     Case 1: { PrintMessage("whole line") }
     Case 7: { hit = Match_LiteralBM(line, line_len, pi) }
+    Default: { PrintMessage("fallback") }
 }
 ```
 
-`Branch` dispatches on an integer value. Cases must be integer literals. No fallthrough — each case is a block. The compiler emits a two-instruction dispatch (CMP + JE) per case.
+`Branch` dispatches on a value with optional `Default:` fallback. No fallthrough — each case is its own block. Dense integer cases (`0..63`) lower to a jump table; sparse integer literals lower to `CMP + JE` chains.
 
 ---
 
@@ -248,11 +251,13 @@ Low addresses
 ## Compilation
 
 ```bash
-# Compile to executable
-ailang program.ailang
+# Compile to default executable (./a.out)
+./ailang.x program.ailang
+./a.out
 
-# Output: program_exec (ELF64, no extension)
-./program_exec
+# Or specify an explicit output path as the second positional argument
+./ailang.x program.ailang program.x
+./program.x
 ```
 
 Programs produce a single ELF64 executable with no shared library dependencies beyond the Linux kernel syscall interface.
@@ -300,11 +305,11 @@ These are the best way to learn the language by reading real, small, focused pro
 
 ## See Also
 
-`AILang Operators Reference`,
-`Library.Arena`,
-`Library.StringUtils`,
-`Library.Regex_Thompson`,
-`Memory Management Reference Manual`,
+`Ailang Operator's Refrence Guide.md`,
+`LibraryImport.Arena` (`Librarys/Library.Arena.ailang`),
+`LibraryImport.StringUtils` (`Librarys/Library.StringUtils.ailang`),
+`LibraryImport.Regex_Thompson` (`Librarys/Library.Regex_Thompson.ailang`),
+`Memory Management Reference Manual.md`,
 `Demo Programs/DEMO_PROGRAMS_TEACHING_INDEX.md` (the full progressive curriculum)
 
 ---

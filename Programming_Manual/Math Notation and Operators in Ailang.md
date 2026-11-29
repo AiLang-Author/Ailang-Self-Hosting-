@@ -1,56 +1,76 @@
-## Mathematical Operators & PEMDAS Support
+# Mathematical Notation & Infix Operators in AILang
 
-AILANG implements **standard mathematical notation** with proper PEMDAS/BODMAS precedence - exactly as taught in mathematics, not the confusing conventions found in many programming languages.
+AILang supports **mathematical infix symbols** alongside its canonical named operator functions (`Add`, `Multiply`, `Power`, etc.), compiling both forms to identical native x86-64 code.
 
-### Supported Operators
+> **Important — Explicit Parentheses Instead of Implicit Precedence:**
+> AILang intentionally does **not** use an implicit PEMDAS/BODMAS precedence table. Every binary infix operation **must** be enclosed in its own pair of parentheses `(lhs op rhs)`. Parentheses make evaluation order 100% explicit and eliminate precedence bugs.
+
+### Supported Infix & Prefix Operators
 
 #### Arithmetic Operators
-- `+` Addition
-- `-` Subtraction  
-- `*` Multiplication
-- `/` Division
-- `%` Modulo (remainder)
-- `^` **Exponentiation** (power) - Yes, the actual math symbol!
+- `(a + b)` — Addition (`Add(a, b)`)
+- `(a - b)` — Subtraction (`Subtract(a, b)`)
+- `-x` — Unary negation (`Subtract(0, x)`)
+- `(a * b)` — Multiplication (`Multiply(a, b)`)
+- `(a / b)` — Integer division (`Divide(a, b)`, truncates toward zero)
+- `(a % b)` — Modulo / remainder (`Modulo(a, b)`)
+- `(a ^ b)` — **Exponentiation** (`Power(a, b)`) — *Note: `^` is math power, NOT bitwise XOR!*
 
-#### Comparison Operators
-- `>` Greater than
-- `<` Less than
-- `>=` Greater than or equal
-- `<=` Less than or equal
-- `==` Equal to
-- `!=` Not equal to
+#### Comparison Operators (return `1` or `0`)
+- `(a > b)` — Greater than (`GreaterThan(a, b)`)
+- `(a < b)` — Less than (`LessThan(a, b)`)
+- `(a >= b)` — Greater than or equal (`GreaterEqual(a, b)`)
+- `(a <= b)` — Less than or equal (`LessEqual(a, b)`)
+- `(a == b)` — Equal to (`EqualTo(a, b)`)
+- `(a != b)` — Not equal to (`NotEqual(a, b)`)
 
 #### Bitwise Operators
-- `&` Bitwise AND
-- `|` Bitwise OR
-- `<<` Left shift
-- `>>` Right shift
-- `~` Bitwise NOT
-- `BitwiseXor()` XOR (function form - no symbol conflict)
+- `(a & b)` — Bitwise AND (`BitwiseAnd(a, b)`)
+- `(a | b)` — Bitwise OR (`BitwiseOr(a, b)`)
+- `(a << n)` — Left shift (`LeftShift(a, n)`)
+- `(a >> n)` — Arithmetic right shift (`RightShift(a, n)`, preserves sign bit)
+- `~a` — Bitwise NOT (`BitwiseNot(a)`)
+- `BitwiseXor(a, b)` — Bitwise XOR (function form only — avoids `^` collision with `Power`)
 
 #### Logical Operators
-- `&&` Logical AND
-- `||` Logical OR
-- `!` Logical NOT
+- `(a && b)` — Short-circuit logical AND (`And(a, b)`)
+- `(a || b)` — Short-circuit logical OR (`Or(a, b)`)
+- `!a` — Logical NOT (`Not(a)`)
 
-### Precedence (HARD PEMDAS)
+### Explicit Grouping Rule
 
-Operations are evaluated in standard mathematical order:
+Each `(...)` pair wraps **one** binary operator. Multi-step formulas nest parentheses to state the exact evaluation order:
 
-1. **P**arentheses `()`MANDATORY
-2. **E**xponents `^` 
-3. **M**ultiplication `*` and **D**ivision `/` (left-to-right)
-4. **A**ddition `+` and **S**ubtraction `-` (left-to-right)
+1. **Parentheses `()` are mandatory** around every binary infix operation.
+2. **One binary operator per `(...)`** — write `((4 * a) * c)`, not `(4 * a * c)`.
+3. **Named primitives and infix freely mix** — e.g., `SquareRoot(((b ^ 2) - ((4 * a) * c)))`.
 
 ### Examples
+
 ```ailang
-// Standard math notation works as expected
-energy = (mass * (c^2))                    // E=mc²
-force = ((G * (m1 * m2)) / r^2)            // Newton's law of gravitation
-quadratic = (-b + sqrt((b^2) - (4*a*c))) / (2*a)  // Quadratic formula
+SubRoutine.Main {
+    mass = 2
+    c = 300
+    energy = (mass * (c ^ 2))                        // E = m * c^2
 
-// No surprises for scientists and engineers
-result = ((2^3) + (4 * 5))                   // = 8 + 20 = 28 (not 160!)
-voltage = (current * resistance)         // Ohm's law
+    G = 10
+    m1 = 50
+    m2 = 20
+    r = 5
+    force = ((G * (m1 * m2)) / (r ^ 2))              // Newton's law (integer form)
 
-HARD PEMDAS RULES PREVENT BUGS AND ERRORS !!!!
+    a = 1
+    b = -5
+    c_term = 6
+    disc = ISqrt(((b ^ 2) - ((4 * a) * c_term)))
+    root1 = (((-b) + disc) / (2 * a))                // Quadratic root -> 3
+
+    result = ((2 ^ 3) + (4 * 5))                     // 8 + 20 = 28
+    PrintNumber(result)
+    PrintMessage("\n")
+}
+
+RunTask(Main)
+```
+
+> **Note on Floating-Point Math:** Standard arithmetic operators (`+`, `-`, `*`, `/`, `^`) operate on 64-bit signed integers. For IEEE-754 `binary64` floating-point math, use `Float_Add`, `Float_Sub`, `Float_Mul`, `Float_Div`, `Float_Sqrt`, `Float_Pow`, etc. (see `AILANG Arithmetic and Mathematical Ope.md`).

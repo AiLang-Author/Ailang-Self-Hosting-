@@ -198,9 +198,9 @@ whatever is there, or crashes.
 For whole blocks, use the bulk builtins rather than a loop of single
 accesses:
 
-- `MemoryCopy(dest, src, count)` copies `count` bytes.
+- `MemoryCopy(dest, src, count)` copies `count` bytes (returns `dest`).
 - `MemorySet(dest, byte, count)` fills `count` bytes.
-- `MemoryCompare(a, b, count)` compares `count` bytes.
+- `MemCompare(a, b, count)` compares `count` bytes (`0` if equal, `1` if different).
 
 ## Older code
 

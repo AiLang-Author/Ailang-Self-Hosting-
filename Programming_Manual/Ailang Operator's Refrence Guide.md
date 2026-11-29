@@ -46,7 +46,7 @@ result = ((a + b) * c)
 | `Subtract(a, b)` | `(a - b)` | Subtraction |
 | `Multiply(a, b)` | `(a * b)` | Multiplication |
 | `Divide(a, b)` | `(a / b)` | Integer division, truncates toward zero |
-| `Modulo(a, b)` | — | Remainder. **See `/=/` below** |
+| `Modulo(a, b)` | `(a % b)` | Remainder |
 | `Power(a, b)` | `(a ^ b)` | Exponentiation. **`^` is Power, NOT XOR** |
 
 ### Division behavior
@@ -74,12 +74,17 @@ BitwiseXor(5, 3)   // → 6    (XOR — function only, no infix)
 
 ---
 
-## Compound Assignment Operators
+## Compound Assignment Operators *(Planned — Not Yet Implemented)*
 
-Compound assignment is a statement — it cannot appear in an expression
-or condition. Left side must be a simple variable.
+> **Compiler Status:** Compound assignment operators (`+=`, `-=`, `*=`, `/=`, `/=/`) are **not yet implemented** in the self-hosting compiler (`./ailang.x`). Today, write explicit reassignment using either named primitives or parenthesized infix:
+> ```ailang
+> i = Add(i, n)      // or: i = (i + n)
+> i = Modulo(i, 8)   // or: i = (i % 8)
+> ```
 
-| Operator | Equivalent | Description |
+Design specification for future compound assignment statements (never valid inside an expression or condition; left side must be a simple variable):
+
+| Planned Operator | Current Equivalent | Description |
 |----------|-----------|-------------|
 | `i += n` | `i = Add(i, n)` | Add and assign |
 | `i -= n` | `i = Subtract(i, n)` | Subtract and assign |
@@ -87,26 +92,9 @@ or condition. Left side must be a simple variable.
 | `i /= n` | `i = Divide(i, n)` | Divide and assign |
 | `i /=/ n` | `i = Modulo(i, n)` | Modulo and assign |
 
-### Why `/=/` for modulo assignment?
+### Design note on `/=/` for modulo assignment
 
-`%=` would be inconsistent — AILang uses `Modulo()` not `%` for the
-base operation. `/=/` is visually distinct from `/=` (divide-assign),
-cannot be confused with any other operator, and reads as
-"divide-remainder-by":
-
-```ailang
-i /=/ 8    // i = Modulo(i, 8)
-i /= 8     // i = Divide(i, 8)   — clearly different
-```
-
-**Compound assignment is never an expression:**
-```ailang
-// VALID
-i += 1
-
-// SYNTAX ERROR — compound assignment inside condition
-IfCondition GreaterThan(i += 1, 0) ThenBlock: { ... }
-```
+`/=/` was proposed as a visually distinct alternative to `/=` (divide-assign) that reads as "divide-remainder-by". Until compound assignment lands in the lexer/parser, always write `i = Modulo(i, 8)` or `i = (i % 8)`.
 
 ---
 
@@ -138,8 +126,7 @@ valid = And(GreaterThan(x, 0), LessThan(x, 100))
 | `Or(a, b)` | `(a \|\| b)` | Logical OR |
 | `Not(a)` | `(!a)` | Logical NOT |
 
-Logical values: `0` is false, any non-zero is true. There are no
-`true` / `false` keywords.
+Logical values: `0` (`False` / `Null`) is false, any non-zero (`True` = `1`) is true. Note that capitalized `True` and `False` are valid keywords, while lowercase `true` / `false` are not.
 
 ```ailang
 IfCondition And(EqualTo(x, 5), GreaterThan(y, 0)) ThenBlock: {
@@ -157,8 +144,8 @@ IfCondition And(EqualTo(x, 5), GreaterThan(y, 0)) ThenBlock: {
 | `BitwiseOr(a, b)` | `(a \| b)` | Bitwise OR |
 | `BitwiseXor(a, b)` | — | Bitwise XOR. **No infix — `^` is Power** |
 | `BitwiseNot(a)` | `(~a)` | Bitwise NOT (complement) |
-| `LeftShift(a, n)` | `(a << n)` | Left shift by n bits |
-| `RightShift(a, n)` | `(a >> n)` | Logical right shift (fills with zeros) |
+| `LeftShift(a, n)` | `(a << n)` | Left shift by n bits (`SHL`) |
+| `RightShift(a, n)` | `(a >> n)` | Arithmetic right shift (`SAR` — preserves sign bit) |
 
 ### XOR has no infix operator
 
@@ -233,8 +220,8 @@ These are compiler primitives for direct memory access.
 
 | Primitive | Description |
 |-----------|-------------|
-| `Allocate(size)` | Allocate `size` bytes, returns `Address` |
-| `Deallocate(ptr, size)` | Return `size` bytes at `ptr` to allocator |
+| `Allocate(size)` | Allocate `size` bytes, returns `Address` (requires `LibraryImport.Arena`) |
+| `Deallocate(ptr, size)` | Return `size` bytes at `ptr` to allocator (requires `LibraryImport.Arena`) |
 | `RDMEM_64(ptr)` | Read 8-byte value at address `ptr` |
 | `WRMEM_64(ptr, val)` | Write 8-byte value `val` to address `ptr` |
 | `RDMEM_8(ptr, offset)` | Read 1 byte at `ptr + offset` |
@@ -274,26 +261,26 @@ Built-in string operations — these are compiler primitives, not library functi
 | `StringCompare(a, b)` | Compare strings. Returns 0 if equal |
 | `StringEquals(a, b)` | Returns 1 if equal, 0 otherwise |
 
-For higher-level string operations (trim, pad, contains, etc.)
-see `Library.StringUtils`.
+For higher-level string operations (trim, pad, multi-character substring search, etc.)
+see `LibraryImport.StringUtils` (`Librarys/Library.StringUtils.ailang`).
 
 ---
 
 ## Intentionally Excluded Operators
 
-These operators exist in C / C++ / Python but are **permanently excluded**
-from AILang. This is philosophy, not oversight.
+These operators exist in C / C++ / Python but are **excluded**
+from standard x86-64 AILang code. This is philosophy, not oversight.
 
 | Operator | Language | Reason excluded |
 |----------|----------|----------------|
 | `++` / `--` | C/C++ | Pre/post ambiguity, UB in expressions |
 | `?:` ternary | C/C++ | Readability — use `IfCondition` |
 | `,` comma | C/C++ | Implicit sequencing, confusing in args |
-| `->` | C/C++ | Use `RDMEM_64(ptr, offset)` |
-| `[]` subscript | C/C++ | Use `RDMEM_64(ptr, Multiply(i, 8))` |
+| `->` | C/C++ | Use `ptr@field` (`LinkagePool`) or `RDMEM_64(ptr, offset)` |
+| `[]` runtime pointer subscript | C/C++ | Use `RDMEM_64(ptr, Multiply(i, 8))` / `WRMEM_64(...)` *(constant-index `arr[0]` and `-hdl` pool indexing exist for specialized uses)* |
 | `&` address-of (unary) | C/C++ | Use `AddressOf(var)` |
 | `*` dereference (unary) | C/C++ | Use `RDMEM_64(ptr)` |
-| `sizeof` | C/C++ | Sizes are explicit in AILang |
+| `sizeof` | C/C++ | Sizes are explicit in AILang (`PoolSize(LinkagePool.T)` for linkage pools) |
 | `~=` / `**=` | Python | Not needed |
 | `^` XOR | C/C++ | `^` is Power in AILang — use `BitwiseXor()` |
 
@@ -303,27 +290,27 @@ from AILang. This is philosophy, not oversight.
 
 ```
 ARITHMETIC          COMPARISON          LOGICAL
-Add(a,b)  (a+b)    EqualTo(a,b)  ==    And(a,b)  &&
-Subtract  (a-b)    NotEqual      !=    Or(a,b)   ||
-Multiply  (a*b)    GreaterThan   >     Not(a)    !
-Divide    (a/b)    LessThan      <
-Modulo    /=/      GreaterEqual  >=
-Power     (a^b)    LessEqual     <=
+Add(a,b)  (a+b)    EqualTo(a,b)  (a==b) And(a,b)  (a&&b)
+Subtract  (a-b)    NotEqual      (a!=b) Or(a,b)   (a||b)
+Multiply  (a*b)    GreaterThan   (a>b)  Not(a)    (!a)
+Divide    (a/b)    LessThan      (a<b)
+Modulo    (a%b)    GreaterEqual  (a>=b)
+Power     (a^b)    LessEqual     (a<=b)
 
-BITWISE                         COMPOUND ASSIGN
-BitwiseAnd(a,b)  (a&b)         i += n    i -= n
-BitwiseOr(a,b)   (a|b)         i *= n    i /= n
-BitwiseXor(a,b)  NO INFIX      i /=/ n
+BITWISE                         ASSIGNMENT
+BitwiseAnd(a,b)  (a&b)         x = expr
+BitwiseOr(a,b)   (a|b)         (+=, -=, *=, /=, /=/ planned;
+BitwiseXor(a,b)  NO INFIX       use x = Add(x, n) today)
 BitwiseNot(a)    (~a)
 LeftShift(a,n)   (a<<n)
-RightShift(a,n)  (a>>n)
+RightShift(a,n)  (a>>n)  [SAR]
 
 MEMORY                          MATH PRIMITIVES
-Allocate(n)                     Abs(n)
-Deallocate(ptr,n)               Min(a,b)  Max(a,b)
-RDMEM_64(ptr)                ISqrt(n)
-WRMEM_64(ptr, val)             Increment(n)
-RDMEM_8(ptr, off)                Decrement(n)
+Allocate(n) [Arena]             Abs(n)
+Deallocate(ptr,n) [Arena]       Min(a,b)  Max(a,b)
+RDMEM_64(ptr)                   ISqrt(n) / SquareRoot(n)
+WRMEM_64(ptr, val)              Increment(n)
+RDMEM_8(ptr, off)               Decrement(n)
 WRMEM_8(ptr, off, val)
 MemChr(ptr,byte,n)
 MemCompare(a,b,n)
@@ -336,10 +323,11 @@ MemoryCopy(dst,src,n)
 
 ## See Also
 
-`AILang Language Introduction`,
-`Library.StringUtils`,
-`Library.Arena`,
-`Memory Management Reference Manual`
+`Intro To Ailang Programming.md`,
+`LibraryImport.StringUtils` (`Librarys/Library.StringUtils.ailang`),
+`LibraryImport.Arena` (`Librarys/Library.Arena.ailang`),
+`Memory Access Guide (RDMEM & WRMEM).md`,
+`Memory Management Reference Manual.md`
 
 ---
 

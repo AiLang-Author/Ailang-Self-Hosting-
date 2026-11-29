@@ -6,32 +6,28 @@ AILang provides direct memory control with no garbage collector and no
 hidden allocation. Every allocation is explicit. Every deallocation is
 explicit. Memory behavior is deterministic and auditable.
 
-The allocator is slab-based (`Library.Arena`) — requests route to
-fixed-size pools rather than going directly to the kernel. This
-eliminates most syscall overhead for the small, frequent allocations
-common in compiler and systems work. See `Library.Arena` for internals.
+The allocator is slab-based (`LibraryImport.Arena`, implemented in
+`Librarys/Library.Arena.ailang`) — requests route to fixed-size pools rather
+than going directly to the kernel. Programs using `Allocate`, `Deallocate`,
+or `AllocateLinkage` must include `LibraryImport.Arena` and call `Arena_Init()`
+at startup.
 
 ---
 
 ## Register Map
 
-AILang uses a fixed register allocation strategy. Understanding it
-matters when writing syscall wrappers or inline assembly.
+AILang uses the System V AMD64 parameter registers (up to 6 parameters)
+plus linear-scan callee-saved homes and a dedicated global pool register.
+Understanding this layout matters when writing syscall wrappers or inline assembly.
 
 | Register | Role |
 |----------|------|
-| RAX | Return values, temporary computations |
-| RBX | General purpose, preserved across calls |
-| RCX | Loop counters, temporaries |
-| RDX | Secondary computations |
-| RSI | Source pointers, string ops |
-| RDI | Destination pointers, string ops |
-| RBP | Stack frame base pointer |
-| RSP | Stack pointer |
-| R8–R9 | 7th and 8th function parameters |
-| R10–R11 | Temporary values |
-| R12–R13 | Preserved temporaries |
-| R14 | Reserved |
+| RAX | Return values, primary accumulator |
+| RDI, RSI, RDX, RCX, R8, R9 | Function parameters 1–6 (max 6 parameters per function) |
+| RBX, R12, R13 | Callee-saved registers / linear-scan variable homes (`R12` also saves `RSP` on aligned calls) |
+| R10–R11 | Caller-saved scratch / syscall temporaries |
+| R14 | Callee-saved register / memory-addressing scratch |
+| RBP, RSP | Stack frame base pointer and stack pointer |
 | **R15** | **Pool table base — NEVER modify** |
 
 **R15 is reserved.** The compiler uses R15 as the base pointer for all
@@ -67,18 +63,17 @@ Low addresses
 
 ## Pool Types
 
-AILang has six pool types. Each has a specific purpose. Using the right
-pool type is the primary memory management decision in AILang code.
+On x86-64, `./ailang.x` compiles **`FixedPool`** (and its alias **`DynamicPool`**) for global state and **`LinkagePool`** for typed heap records. Other specialized pool keywords (`TemporalPool`, `ActorPool`, etc.) are reserved in the parser only.
 
 ### FixedPool
 
-Global, static, O(1) access. The most common pool type.
+Global, static, O(1) access. The primary global state mechanism in AILang.
 
 ```ailang
 FixedPool.Config {
     "buffer_size": Initialize=4096
     "max_retries": Initialize=3
-    "debug_mode":  Initialize=0
+    "debug_mode":  Initialize=0, CanChange=True
 }
 
 // Read
@@ -92,118 +87,90 @@ Config.debug_mode = 1
 `MOV [R15 + offset], RAX` (write) — single instruction, no indirection.
 
 **Use when:** Global state, configuration, counters, statistics, flags.
-Maximum 131,072 variables (1 MB pool table limit).
+Maximum **32,768** variables (256 KiB `mmap` pool table limit).
 
 Each variable occupies exactly 8 bytes, addressed as `[R15 + index*8]`.
 
 ---
 
-### DynamicPool
-
-Heap-allocated, growable. Two-instruction access (load pointer, then
-access field).
+### DynamicPool *(Currently Aliased to FixedPool on x86-64)*
 
 ```ailang
 DynamicPool.Cache {
-    "entries": Initialize=0
-    "hits":    Initialize=0
-    "misses":  Initialize=0
+    "entries": Initialize=0, CanChange=True
+    "hits":    Initialize=0, CanChange=True
+    "misses":  Initialize=0, CanChange=True
 }
 
 Cache.entries = Add(Cache.entries, 1)
 hits = Cache.hits
 ```
 
-**Memory layout:**
-```
-Stack: [pointer to heap block]
-           ↓
-Heap:  [capacity: 8][size: 8][field0: 8][field1: 8]...
-       ←── header ──→ ←──────── data ────────→
-```
-
-**Use when:** Data that grows dynamically, lifetime spans multiple
-functions, growable collections.
+> **Compiler Reality (`./ailang.x`):** In the current self-hosting x86-64 compiler, `DynamicPool` lowers through the exact same `Compile_RegisterPool` path as `FixedPool`, allocating static 8-byte slots in the `R15` pool table rather than a growable heap block. For heap-allocated growable collections, use `LibraryImport.Arrays` (`Array.Create`, `Array.Push`) or `Allocate(bytes)`.
 
 ---
 
-### TemporalPool
+### TemporalPool *(Parsed Only — Not Implemented in x86-64 Codegen)*
 
-Scope-bound. Lifetime tied to the function or block that declares it.
-Freed automatically on scope exit.
-
-```ailang
-Function.Process.Compress {
-    Body: {
-        TemporalPool.Workspace {
-            "scratch": Initialize=0
-            "offset":  Initialize=0
-        }
-
-        Workspace.scratch = Allocate(1024)
-        // ... use scratch ...
-        // Freed automatically on return
-    }
-}
-```
-
-**Use when:** Function-local temporaries, intermediate computation
-buffers, short-lived working sets.
+`TemporalPool` is reserved in the lexer/parser for future scope-bound pool experiments, **but is not implemented in x86-64 code generation** (and pool declarations are only valid at top-level file scope, not inside `Function` bodies). For function-local state, use normal local variables or pair `Allocate(size)` with `Deallocate(ptr, size)`.
 
 ---
 
 ### LinkagePool
 
-Structured, typed data blocks for passing complex data between
-functions. Fields have names, types, and optional direction constraints.
+Structured, typed heap records for passing complex data between
+functions. Fields occupy 8 bytes each (or inline nested structs via `Type=LinkagePool.Sub`) with optional `Direction=Input|Output|InOut` parameter constraints. Field access **requires `@` notation** (`ptr@field`), not `.` notation.
 
 ```ailang
+// Requires LibraryImport.Arena (and Arena_Init() at startup)
 LinkagePool.Request {
-    "method":   Initialize=0
-    "path":     Initialize=0
-    "body_len": Initialize=0
-    "status":   Initialize=0
+    "method":   Initialize=0, CanChange=True
+    "path":     Initialize=0, CanChange=True
+    "body_len": Initialize=0, CanChange=True
+    "status":   Initialize=0, CanChange=True
 }
 
 // Allocate an instance
 req = AllocateLinkage(LinkagePool.Request)
 
-// Access fields with dot notation
-req.method   = 1
-req.path     = path_ptr
-req.body_len = 256
+// Access fields with @ notation (NOT dot notation!)
+req@method   = 1
+req@path     = path_ptr
+req@body_len = 256
 
 // Read fields
-method = req.method
+method = req@method
+
+// Free when done
+FreeLinkage(req, LinkagePool.Request)
 ```
 
-**Field memory layout:** Each field occupies 8 bytes, contiguous from
-the allocation base. Field names are compile-time — no runtime lookup.
+**Field memory layout:** Each scalar/pointer field occupies 8 bytes, contiguous from
+the allocation base (`@` includes a runtime null check). Field offsets are resolved at compile time — no runtime hash lookup.
 
 **Type safety:** The compiler tracks which `LinkagePool` type each
-variable holds. Accessing a field that doesn't belong to the type is a
-compile error:
+variable or typed parameter (`Input: req: LinkagePool.Request`) holds. Accessing a field that doesn't belong to the type is a compile error:
 
 ```ailang
-LinkagePool.TypeA { "field1": Initialize=0 }
-LinkagePool.TypeB { "field2": Initialize=0 }
+LinkagePool.TypeA { "field1": Initialize=0, CanChange=True }
+LinkagePool.TypeB { "field2": Initialize=0, CanChange=True }
 
 a = AllocateLinkage(LinkagePool.TypeA)
-a.field1 = 10   // valid
-a.field2 = 20   // COMPILE ERROR: field2 not in TypeA
+a@field1 = 10   // valid
+a@field2 = 20   // COMPILE ERROR: field2 not in TypeA
 ```
 
-**Use when:** Structured data passed between functions, typed records,
-inter-module communication.
+> **Note:** Do not chain multiple `@` dereferences in one expression (`a@b@c` fails to parse because the left side of `@` must be a variable identifier). Assign intermediate pointers to a local variable first (`b = a@b`, then `b@c`).
+
+**Use when:** Structured heap records, linked lists/trees (`PointerTo=LinkagePool.Node`), typed inter-module data.
 
 ---
 
-### Other Pool Types
+### Other Reserved Pool Keywords *(Unimplemented in x86-64 Codegen)*
 
-These pool types exist in the keyword table and parser for specialized
-subsystems. They follow the same declaration syntax as `FixedPool`.
+These pool keywords exist in the lexer and parser for future/experimental subsystems, **but emit no x86-64 code** (`Unknown node type` warning if used):
 
-| Type | Purpose |
+| Keyword | Planned Purpose |
 |------|---------|
 | `NeuralPool` | Neural network layer state |
 | `KernelPool` | Kernel module interface data |
@@ -258,21 +225,21 @@ Arena_Reset()
 
 ## Raw Memory Operations
 
+Every width has a read and a write: `RDMEM_8/16/32/64`, the sign-extending `RDMEM_S8/S16/S32`, and `WRMEM_8/16/32/64`, each taking `(addr)` or `(base, offset)`. See `Memory Access Guide (RDMEM & WRMEM).md` for the full set and the `_IO_` forms for device memory.
+
 | Primitive | Description |
 |-----------|-------------|
 | `RDMEM_64(ptr)` | Read 8-byte value at `ptr` |
 | `WRMEM_64(ptr, val)` | Write 8-byte value to `ptr` |
 | `RDMEM_8(ptr, offset)` | Read 1 byte at `ptr + offset` |
 | `WRMEM_8(ptr, offset, val)` | Write 1 byte at `ptr + offset` |
-
-Every width has a read and a write: `RDMEM_8/16/32/64`, the sign-extending `RDMEM_S8/S16/S32`, and `WRMEM_8/16/32/64`, each taking `(addr)` or `(base, offset)`. See *Memory Access Guide (RDMEM & WRMEM)* for the full set and the `_IO_` forms for device memory.
-| `MemoryCopy(dst, src, n)` | Copy `n` bytes (SSE2-vectorized) |
+| `MemoryCopy(dst, src, n)` | Copy `n` bytes, returns `dst` (SSE2-vectorized) |
 | `MemorySet(ptr, val, n)` | Fill `n` bytes with `val` |
 | `MemChr(ptr, byte, n)` | Find byte in `n` bytes, returns offset or -1 (SSE2) |
-| `MemCompare(a, b, n)` | Compare `n` bytes, returns 0 if equal (SSE2) |
+| `MemCompare(a, b, n)` | Compare `n` bytes, returns 0 if equal, 1 if different (SSE2) |
 | `MemMem(hay, haylen, needle, needlen)` | First offset of `needle` in `hay`, or -1 (SSE2) |
 | `MemMemFold(hay, haylen, needle, needlen)` | Same search, folding ASCII A–Z to a–z on both sides (SSE2) |
-| `AddressOf(var)` | Get address of a variable |
+| `AddressOf(var)` | Get address of a local variable, parameter, or function |
 
 ```ailang
 // Array element access (8-byte elements)
@@ -293,15 +260,15 @@ score = RDMEM_64(ptr, 16)
 
 ## Best Practices
 
-### Choose the right pool type
+### Choose the right storage mechanism
 
-| Need | Pool |
+| Need | Mechanism |
 |------|------|
 | Global config / counters / flags | `FixedPool` |
-| Growable collections | `DynamicPool` |
-| Function-local temporaries | `TemporalPool` |
-| Typed structured data | `LinkagePool` |
-| Raw buffers / byte arrays | `Allocate()` |
+| Growable dynamic collections | `LibraryImport.Arrays` (`Array.Create`, `Array.Push`) |
+| Function-local temporaries | Local variables (`x = ...`) or `Allocate` / `Deallocate` |
+| Typed structured heap records | `LinkagePool` (`ptr@field`) |
+| Raw buffers / byte arrays | `Allocate()` + `RDMEM_*` / `WRMEM_*` |
 
 ### Always pair Allocate with Deallocate
 
@@ -354,15 +321,16 @@ buf = Allocate(aligned)
 
 ## Performance Notes
 
-### FixedPool is the fastest access in AILang
+### FixedPool is the fastest global access in AILang
 
 Single instruction: `MOV RAX, [R15 + offset]`. No pointer chasing, no
-cache miss after warmup. Use FixedPool for anything in a hot path.
+cache miss after warmup. Use `FixedPool` for global state in a hot path.
 
-### DynamicPool costs one extra indirection
+### LinkagePool accesses cost one pointer load + offset
 
-Two instructions: load heap pointer from stack, then access field.
-One potential cache miss if the heap block is cold.
+Reading `ptr@field` loads the struct base pointer, checks for null, and
+reads `[ptr + offset]`. Keep hot inner-loop scalars in local variables
+rather than repeatedly chasing heap pointers.
 
 ### Allocate cost scales with size
 
@@ -414,30 +382,39 @@ SubRoutine.SwapBuffers {
 
 ```ailang
 FixedPool.Ring {
-    "buf":   Initialize=0
-    "head":  Initialize=0
-    "tail":  Initialize=0
+    "buf":   Initialize=0, CanChange=True
+    "head":  Initialize=0, CanChange=True
+    "tail":  Initialize=0, CanChange=True
     "size":  Initialize=256
-    "count": Initialize=0
+    "count": Initialize=0, CanChange=True
 }
 
-SubRoutine.RingPush {
-    // assumes: value is set by caller
-    IfCondition LessThan(Ring.count, Ring.size) ThenBlock: {
-        offset = Multiply(Ring.tail, 8)
-        WRMEM_64(Ring.buf, offset, value)
-        Ring.tail  = Modulo(Add(Ring.tail, 1), Ring.size)
-        Ring.count = Add(Ring.count, 1)
+Function.RingPush {
+    Input: value: Integer
+    Output: Integer
+    Body: {
+        IfCondition LessThan(Ring.count, Ring.size) ThenBlock: {
+            offset = Multiply(Ring.tail, 8)
+            WRMEM_64(Ring.buf, offset, value)
+            Ring.tail  = Modulo(Add(Ring.tail, 1), Ring.size)
+            Ring.count = Add(Ring.count, 1)
+            ReturnValue(1)
+        }
+        ReturnValue(0)
     }
 }
 
-SubRoutine.RingPop {
-    // sets: value for caller
-    IfCondition GreaterThan(Ring.count, 0) ThenBlock: {
-        offset = Multiply(Ring.head, 8)
-        value = RDMEM_64(Ring.buf, offset)
-        Ring.head  = Modulo(Add(Ring.head, 1), Ring.size)
-        Ring.count = Subtract(Ring.count, 1)
+Function.RingPop {
+    Output: Integer
+    Body: {
+        IfCondition GreaterThan(Ring.count, 0) ThenBlock: {
+            offset = Multiply(Ring.head, 8)
+            value = RDMEM_64(Ring.buf, offset)
+            Ring.head  = Modulo(Add(Ring.head, 1), Ring.size)
+            Ring.count = Subtract(Ring.count, 1)
+            ReturnValue(value)
+        }
+        ReturnValue(0)
     }
 }
 ```
@@ -489,10 +466,10 @@ Function.BumpAlloc {
 - Or: use `Arena_Reset()` at natural boundaries instead of tracking
   individual allocations
 
-### Pool table overflow (compiler error)
+### Pool table overflow
 
-More than 131,072 `FixedPool` variables. Move large collections to
-`DynamicPool` or `Allocate`.
+More than **32,768** `FixedPool` / `DynamicPool` variables (256 KiB `R15` pool table limit). Move large collections to
+`LibraryImport.Arrays` (`Array.Create`) or `Allocate`.
 
 ### Corrupted allocator (crash on Deallocate)
 
@@ -504,9 +481,10 @@ list. Wrong size → wrong slab → corrupted free list pointer.
 
 ## See Also
 
-`Library.Arena`,
-`AILang Language Introduction`,
-`AILang Operators Reference`
+`LibraryImport.Arena` (`Librarys/Library.Arena.ailang`),
+`Memory Access Guide (RDMEM & WRMEM).md`,
+`Intro To Ailang Programming.md`,
+`Ailang Operator's Refrence Guide.md`
 
 ---
 
