@@ -944,6 +944,7 @@ static void on_tree_fdel(GtkMenuItem *, gpointer) {
     int id = 0;
     if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2) {
         char cmd[40];
+        if (kind == 'K' || kind == 'Y' || kind == 'D' || kind == 'H' || kind == 'Q') return;
         if (kind == 'N') snprintf(cmd, sizeof cmd, "pdel %d", id);
         else snprintf(cmd, sizeof cmd, "fdel %d", id);
         write_cmd(cmd);
@@ -2268,6 +2269,10 @@ static gboolean on_key(GtkWidget *, GdkEventKey *e, gpointer) {
     }
     if (hud_handle_key(e))
         return TRUE;
+    if (hud_is_enter(e->keyval)) {
+        write_cmd("skok");
+        return TRUE;
+    }
     if (e->keyval == GDK_KEY_m || e->keyval == GDK_KEY_M) {
         write_cmd("mode");
         return TRUE;
