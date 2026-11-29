@@ -22,6 +22,8 @@
 #include <errno.h>
 #include <signal.h>
 
+#include "tree_eye.h"
+
 static char g_dir[512];
 static char path_meta[600], path_frame[600], path_gen[600], path_cmd[600];
 static char path_status[600], path_tool[600], path_hud[600], path_path[600];
@@ -908,6 +910,9 @@ static void on_tree_eye(GtkMenuItem *, gpointer) {
         write_cmd(cmd);
     }
 }
+static void on_tree_body_eye(GtkMenuItem *, gpointer) {
+    write_cmd("bvis");
+}
 static void on_tree_name(GtkMenuItem *, gpointer) {
     char kind = 0;
     int id = 0;
@@ -954,6 +959,11 @@ static void popup_tree_menu(GdkEventButton *e) {
     if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2 && kind == 'N') {
         GtkWidget *eye = gtk_menu_item_new_with_label("Show / Hide plane");
         g_signal_connect(eye, "activate", G_CALLBACK(on_tree_eye), NULL);
+        gtk_menu_shell_append(GTK_MENU_SHELL(m), eye);
+    }
+    if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2 && (kind == 'B' || kind == 'R')) {
+        GtkWidget *eye = gtk_menu_item_new_with_label("Show / Hide body");
+        g_signal_connect(eye, "activate", G_CALLBACK(on_tree_body_eye), NULL);
         gtk_menu_shell_append(GTK_MENU_SHELL(m), eye);
     }
     const char *labs[] = {"Edit / Modify", "Name…", "Delete feature", "Back", "Forward", "Timeline", NULL};
@@ -1280,6 +1290,18 @@ static void on_help(GtkButton *, gpointer) {
     gtk_widget_destroy(dlg);
 }
 
+/* Side count for the polygon rubber band. The title strip already has polyN=. */
+static int hud_poly_sides(const char *line) {
+    const char *p;
+    int n;
+    if (!line) return 6;
+    p = strstr(line, "polyN=");
+    if (!p) return 6;
+    n = atoi(p + 6);
+    if (n < 3 || n > 64) return 6;
+    return n;
+}
+
 static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer) {
     GtkAllocation al;
     gtk_widget_get_allocation(w, &al);
@@ -1366,7 +1388,7 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer) {
         } else if (tool == 17) {
             double dashes[] = {5.0, 3.0};
             cairo_set_dash(cr, dashes, 2, 0);
-            int ns = 6;
+            int ns = hud_poly_sides(G.hud_line);
             if (ns < 3) ns = 3;
             double a0 = atan2((double)dy, (double)dx);
             double step = 6.283185307179586 / (double)ns;
@@ -2608,26 +2630,32 @@ static void load_tree(void) {
                 if (depth > 3) depth = 3;
                 char cmd[32], shown[96];
                 snprintf(cmd, sizeof cmd, "tree %c %d", kind, id);
-                {
-                    char clean[80];
-                    int ci = 0, li = 0;
-                    while (lab[li] && ci < 79) {
-                        unsigned char c = (unsigned char)lab[li++];
-                        if (c >= 32 && c < 127) clean[ci++] = (char)c;
-                    }
-                    clean[ci] = 0;
-                    snprintf(shown, sizeof shown, "%s%s", mark == '*' ? "* " : "", clean);
+                char clean[80], body[80];
+                int ci = 0, li = 0;
+                while (lab[li] && ci < 79) {
+                    unsigned char c = (unsigned char)lab[li++];
+                    if (c >= 32 && c < 127) clean[ci++] = (char)c;
                 }
+                clean[ci] = 0;
+                int eye = tree_eye_code(clean, body, sizeof body);
+                static int has_open = -1, has_shut = -1;
+                if (has_open < 0) {
+                    GtkIconTheme *th = gtk_icon_theme_get_default();
+                    has_open = gtk_icon_theme_has_icon(th, "eye-open-negative-filled-symbolic");
+                    has_shut = gtk_icon_theme_has_icon(th, "eye-not-looking-symbolic");
+                }
+                const char *icon = tree_eye_icon(eye, has_open, has_shut);
+                snprintf(shown, sizeof shown, "%s%s", mark == '*' ? "* " : "", body);
                 GtkTreeIter it;
                 if (depth == 0 || !have[depth - 1])
                     gtk_tree_store_append(G.tstore, &it, NULL);
                 else
                     gtk_tree_store_append(G.tstore, &it, &stack[depth - 1]);
                 if (g_utf8_validate(shown, -1, NULL))
-                    gtk_tree_store_set(G.tstore, &it, 0, shown, 1, cmd, -1);
+                    gtk_tree_store_set(G.tstore, &it, 0, shown, 1, cmd, 2, icon, -1);
                 else {
                     char *v = g_utf8_make_valid(shown, -1);
-                    gtk_tree_store_set(G.tstore, &it, 0, v ? v : "?", 1, cmd, -1);
+                    gtk_tree_store_set(G.tstore, &it, 0, v ? v : "?", 1, cmd, 2, icon, -1);
                     g_free(v);
                 }
                 stack[depth] = it;
@@ -2675,25 +2703,28 @@ static gboolean on_tree_btn(GtkWidget *w, GdkEventButton *e, gpointer) {
             if ((int)e->x >= area.x) {
                 GtkTreeIter it;
                 gchar *cmd = NULL;
-                gchar *lab = NULL;
+                gchar *icon = NULL;
                 int eyed = 0;
                 if (gtk_tree_model_get_iter(GTK_TREE_MODEL(G.tstore), &it, path)) {
-                    gtk_tree_model_get(GTK_TREE_MODEL(G.tstore), &it, 0, &lab, 1, &cmd, -1);
+                    gtk_tree_model_get(GTK_TREE_MODEL(G.tstore), &it, 1, &cmd, 2, &icon, -1);
                     char k = 0;
                     int id = 0;
-                    if (cmd && sscanf(cmd, "tree %c %d", &k, &id) == 2 && k == 'N') {
-                        int zone = 18;
-                        if (lab && lab[0] == '*') zone = 36;
-                        if ((int)e->x < area.x + zone) {
-                            char out[40];
+                    /* 16px eye plus the cell pad. The name starts after this. */
+                    if (cmd && icon && icon[0] &&
+                        sscanf(cmd, "tree %c %d", &k, &id) == 2 &&
+                        (int)e->x < area.x + 24 &&
+                        (k == 'N' || k == 'B' || k == 'R')) {
+                        char out[40];
+                        if (k == 'N')
                             snprintf(out, sizeof out, "peye %d", id);
-                            write_cmd(out);
-                            eyed = 1;
-                        }
+                        else
+                            snprintf(out, sizeof out, "bvis");
+                        write_cmd(out);
+                        eyed = 1;
                     }
                 }
                 g_free(cmd);
-                g_free(lab);
+                g_free(icon);
                 if (!eyed) tree_send(GTK_TREE_VIEW(w), path, 0);
             }
             gtk_tree_path_free(path);
@@ -3062,6 +3093,11 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(vw), mk_btn("Sketch", "skvis"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vw), mk_btn("Wire", "wire"), FALSE, FALSE, 0);
     {
+        GtkWidget *bb = mk_btn("Hide", "bvis");
+        gtk_widget_set_tooltip_text(bb, "Hide or show the solid. Planes and sketches stay.");
+        gtk_box_pack_start(GTK_BOX(vw), bb, FALSE, FALSE, 0);
+    }
+    {
         GtkWidget *lb = gtk_label_new(" Solid");
         gtk_box_pack_start(GTK_BOX(vw), lb, FALSE, FALSE, 4);
         GtkWidget *sc = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 20, 100, 5);
@@ -3095,13 +3131,19 @@ int main(int argc, char **argv) {
     gtk_widget_set_halign(G.fold_btn, GTK_ALIGN_FILL);
     g_signal_connect(G.fold_btn, "clicked", G_CALLBACK(on_tree_fold), NULL);
     gtk_box_pack_start(GTK_BOX(side), G.fold_btn, FALSE, FALSE, 0);
-    G.tstore = gtk_tree_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    G.tstore = gtk_tree_store_new(3, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     G.treev = gtk_tree_view_new_with_model(GTK_TREE_MODEL(G.tstore));
     gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(G.treev), FALSE);
     gtk_tree_view_set_enable_tree_lines(GTK_TREE_VIEW(G.treev), TRUE);
     gtk_tree_view_set_show_expanders(GTK_TREE_VIEW(G.treev), TRUE);
+    GtkCellRenderer *ico = gtk_cell_renderer_pixbuf_new();
     GtkCellRenderer *cr = gtk_cell_renderer_text_new();
-    gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(G.treev), -1, "", cr, "text", 0, NULL);
+    GtkTreeViewColumn *tcol = gtk_tree_view_column_new();
+    gtk_tree_view_column_pack_start(tcol, ico, FALSE);
+    gtk_tree_view_column_set_attributes(tcol, ico, "icon-name", 2, NULL);
+    gtk_tree_view_column_pack_start(tcol, cr, TRUE);
+    gtk_tree_view_column_set_attributes(tcol, cr, "text", 0, NULL);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(G.treev), tcol);
     g_signal_connect(G.treev, "row-activated", G_CALLBACK(on_tree_row), NULL);
     g_signal_connect(G.treev, "button-press-event", G_CALLBACK(on_tree_btn), NULL);
     g_signal_connect(G.treev, "button-release-event", G_CALLBACK(on_tree_btn), NULL);
