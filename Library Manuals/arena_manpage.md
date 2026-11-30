@@ -10,8 +10,7 @@
 LibraryImport.Arena
 ```
 
-> Auto-imported by most standard libraries. Safe to import multiple
-> times — the compiler deduplicates.
+> Imported by most standard libraries (`LibraryImport.Arrays`, `LibraryImport.Hash`, etc.). Standalone programs using `Allocate` / `Deallocate` directly must include `LibraryImport.Arena` and call `Arena_Init()` at startup. Safe to import multiple times — the compiler deduplicates.
 
 ---
 
@@ -38,10 +37,7 @@ still compile. Real apps should `Arena_Init()`.
 
 ### Architecture
 
-The Arena uses nine fixed-size slab pools plus one general pool for
-large allocations. Each slab maintains a free list and a bump pointer
-into mmap'd chunks. Freed slots return to the free list and are reused
-before new bump space is consumed.
+The Arena uses **13 fixed-size slab pools** (`24` bytes up to `65,536` bytes) plus a power-of-two `LargeMmapCache` (`128 KiB` to `4 MiB` buckets) and direct `mmap` for oversized blocks. Each slab maintains an XOR-guarded free list (`ArenaGuard.secret`) and a bump pointer into 4 MiB `mmap`'d chunks. Freed slots return to the free list and are reused before new bump space is consumed.
 
 | Slab | Max allocation size |
 |------|-------------------|
@@ -54,12 +50,13 @@ before new bump space is consumed.
 | Slab1024 | 1 024 bytes |
 | Slab2048 | 2 048 bytes |
 | Slab4096 | 4 096 bytes |
-| ArenaGeneral | > 4 096 bytes |
+| Slab8192 | 8 192 bytes |
+| Slab16384 | 16 384 bytes |
+| Slab32768 | 32 768 bytes |
+| Slab65536 | 65 536 bytes |
+| LargeMmapCache / direct `mmap` | > 65 536 bytes |
 
-`Allocate(n)` routes to the smallest slab that fits `n`. Allocations
-larger than 4096 bytes go to `ArenaGeneral` which uses a linear bump
-allocator backed by direct `mmap`. Large allocations cannot be
-individually freed — use `Arena_Reset` or `Arena_FreeAll` to reclaim.
+`Allocate(n)` routes to the smallest slab that fits `n`. Allocations larger than 65,536 bytes use `LargeMmapCache` (power-of-two buckets from 128 KiB to 4 MiB) or direct `mmap` and **can** be individually freed with `Deallocate(ptr, size)` using their matching allocation size.
 
 ---
 
@@ -78,9 +75,7 @@ Function.Arena_Init
     Output: Integer    // 1 on success
 ```
 
-Initializes all nine slab pools and the general arena by `mmap`ing one
-chunk per pool. Called automatically at program startup — user code
-does not need to call this.
+Initializes all 13 slab pools, the large-mmap cache, and the free-list pointer guard (`getrandom` syscall 318). **Must be called explicitly at program startup** (e.g. at the start of `SubRoutine.Main`) before calling `Allocate` or `AllocateLinkage`, unless another initializer (`Arrays_EnsureArena`, `Hash.New`, etc.) calls it first.
 
 ---
 
@@ -106,14 +101,9 @@ Function.Arena_Free
     Input: size: Integer
 ```
 
-Returns `ptr` to the appropriate slab free list based on `size`.
-Passing `size = 0` for large allocations is a no-op — use
-`Arena_Reset` to reclaim general arena memory. This is the function
-`Deallocate(ptr, size)` compiles to.
+Returns `ptr` to the appropriate slab free list (or `LargeMmapCache` / `munmap` for `> 65536` bytes) based on `size`. This is the function `Deallocate(ptr, size)` compiles to.
 
-**Note:** Passing a `size` that does not match the original allocation
-routes to the wrong slab and corrupts the free list. Always pass the
-same size used in `Allocate`.
+**Critical Warning:** Never pass `size = 0` or a mismatched `size` to `Deallocate(ptr, size)`! Because `LessEqual(0, 24)` is true, `Deallocate(ptr, 0)` routes `ptr` into `Slab24` and **corrupts `Slab24.free_list`**. Always pass the exact byte count used in `Allocate(size)`.
 
 ---
 
@@ -214,30 +204,43 @@ next free pointer (intrusive linked list, zero extra overhead).
 
 ---
 
-## CONSTANTS
+## CONSTANTS & ADDITIONAL HELPERS
 
-```
-ArenaConst.CHUNK_SIZE    // size of each mmap'd chunk (default: 65536)
+```ailang
+ArenaConst.CHUNK_SIZE              // size of each mmap'd slab chunk (default: 4194304 = 4 MiB)
+Arena_ArrayCreate(capacity)        // allocate size-prefixed array in Arena
+Arena_ArrayResize(old_arr, cap)    // resize Arena-backed array
+Arena_ScratchBegin()               // begin temporary scratch region
+Arena_ScratchAlloc(size)           // bump-allocate in scratch region
+Arena_ScratchEnd()                 // reset scratch region
+Arena_Report()                     // print slab usage statistics
 ```
 
 ---
 
 ## EXAMPLE
 
-```
-// Normal use — just use Allocate / Deallocate
-buf = Allocate(256)
-SetByte(buf, 0, 72)   // 'H'
-// ... use buf ...
-Deallocate(buf, 256)
+```ailang
+LibraryImport.Arena
 
-// Reset between compiler passes
-Arena_Reset()
+SubRoutine.Main {
+    Arena_Init()
 
-// Large temporary buffer (general arena, no individual free)
-big = Allocate(1048576)   // 1 MiB — goes to ArenaGeneral
-// ... use big ...
-// Arena_Reset() or Arena_FreeAll() reclaims it
+    // Normal use — Allocate / Deallocate with matching size
+    buf = Allocate(256)
+    WRMEM_8(buf, 0, 72)   // 'H'
+    WRMEM_8(buf, 1, 0)    // NUL
+    Deallocate(buf, 256)
+
+    // Large buffer (> 65536 bytes -> LargeMmapCache, freed with matching size)
+    big = Allocate(1048576)
+    Deallocate(big, 1048576)
+
+    // Reset all slabs between passes
+    Arena_Reset()
+}
+
+RunTask(Main)
 ```
 
 ---

@@ -32,15 +32,16 @@ Function.Calculate {
     Body: { ... }
 }
 
-// Need more? Use a list:
+// Need more? Pass an Array (requires LibraryImport.Arrays) or LinkagePool struct:
 Function.ProcessMany {
     Input: params: Address
     Output: Integer
     Body: {
-        a = XArray.XGet(params, 0)
-        b = XArray.XGet(params, 1)
-        c = XArray.XGet(params, 2)
+        a = Array.Get(params, 0)
+        b = Array.Get(params, 1)
+        c = Array.Get(params, 2)
         // ... etc
+        ReturnValue(Add(a, Add(b, c)))
     }
 }
 ```
@@ -140,14 +141,13 @@ Function.ProcessTree {
 For deep structures, use an explicit stack:
 
 ```ailang
+// Requires LibraryImport.Arrays (and Arena_Init() at startup)
 SubRoutine.ProcessTreeSafe {
-    stack = XArray.XCreate(1000)
-    XArray.XPush(stack, root)
+    stack = Array.Create(1000)
+    Array.Push(stack, root)
     
-    WhileLoop GreaterThan(XArray.XSize(stack), 0) {
-        size = XArray.XSize(stack)
-        node = XArray.XGet(stack, Subtract(size, 1))
-        XArray.XPop(stack)
+    WhileLoop GreaterThan(Array.Size(stack), 0) {
+        node = Array.Pop(stack)
         
         // Process node...
         
@@ -155,14 +155,14 @@ SubRoutine.ProcessTreeSafe {
         left = GetLeft(node)
         right = GetRight(node)
         IfCondition NotEqual(left, 0) ThenBlock: {
-            XArray.XPush(stack, left)
+            Array.Push(stack, left)
         }
         IfCondition NotEqual(right, 0) ThenBlock: {
-            XArray.XPush(stack, right)
+            Array.Push(stack, right)
         }
     }
     
-    XArray.XDestroy(stack)
+    Array.Destroy(stack)
 }
 ```
 

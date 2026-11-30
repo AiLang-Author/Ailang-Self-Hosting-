@@ -5,418 +5,290 @@
 2. [File Writing Operations](#file-writing-operations)
 3. [File Reading Operations](#file-reading-operations)
 4. [File System Queries](#file-system-queries)
-5. [Advanced File Operations](#advanced-file-operations)
+5. [Low-Level File Descriptor Operations](#low-level-file-descriptor-operations)
 6. [Examples and Patterns](#examples-and-patterns)
 7. [Error Handling](#error-handling)
 8. [Performance Considerations](#performance-considerations)
 
 ## Overview
 
-AILANG provides a comprehensive set of file I/O operations that enable applications to read, write, and query files on the local file system. The file I/O system is designed for simplicity and safety, with automatic memory management and string integration.
+AILANG provides built-in file I/O compiler primitives (`Librarys/Compiler/Compile/Library.CCompileFile.ailang`) that lower directly to Linux/Haiku system calls.
 
 ### Supported File Operations
-- **File Writing**: `WriteTextFile`, `AppendTextFile`
-- **File Reading**: `ReadTextFile` (planned)
-- **File Queries**: `FileExists`, `GetFileSize` (planned)
-- **String Integration**: Works seamlessly with `StringConcat`, `NumberToString`
-- **Dynamic Filenames**: Runtime filename generation from variables and expressions
+- **High-Level File Writing**: `WriteTextFile(filename, content)` *(note: `AppendTextFile` is not a builtin — use `FileOpen` with `O_WRONLY|O_CREAT|O_APPEND` = `1089` + `FileWrite`)*
+- **High-Level File Reading**:
+  - `ReadTextFile(filename)` — auto-allocates (`mmap`) a NUL-terminated buffer and returns its address (`0` on error)
+  - `ReadTextFile(filename, buffer, max_bytes)` — reads into a caller-supplied buffer and returns `bytes_read` (`< 0` on error)
+  - `ReadBinaryFile(filename, buffer, max_bytes)` — opens, reads up to `max_bytes` into `buffer`, closes, and returns `bytes_read` (`-1` on error)
+- **File Queries**:
+  - `FileExists(filename)` — returns `1` if accessible, `0` otherwise
+  - `FileGetSize(fd)` (alias `GetFileSize(fd)`) — returns byte size of an open file descriptor `fd`
+- **Low-Level Descriptor I/O**:
+  - `FileOpen(path [, flags [, mode]])` (alias `OpenFile`)
+  - `FileRead(fd, buffer, count)`
+  - `FileWrite(fd, buffer, count)` (alias `WriteBinaryFile(fd, buffer, count)`)
+  - `FileSeek(fd, offset, whence)`
+  - `FileClose(fd)` (alias `CloseFile`)
+
+---
 
 ## File Writing Operations
 
-### WriteTextFile
+### `WriteTextFile`
 
-The primary file writing function that creates or overwrites text files:
+Creates or overwrites a text file (`O_WRONLY | O_CREAT | O_TRUNC`, mode `0644`):
 
 ```ailang
-WriteTextFile(filename, content)
+bytes_written = WriteTextFile(filename, content)
 ```
 
 **Parameters:**
-- **filename**: String literal, variable, or expression containing the target file path
-- **content**: String literal, variable, or expression containing the text data to write
-
-**Behavior:**
-- Creates new file if it doesn't exist
-- Overwrites existing files completely
-- Handles empty content (creates zero-byte file)
-- Supports relative and absolute paths
-- Automatically manages file handles and cleanup
+- **filename**: NUL-terminated file path (`Address` / string literal)
+- **content**: NUL-terminated text string to write
 
 **Examples:**
 
 ```ailang
-// Basic literal usage
-WriteTextFile("output.txt", "Hello, AILANG!")
+LibraryImport.Arena
 
-// With variables
-filename = "data.txt"
-message = "Processing complete"
-WriteTextFile(filename, message)
+SubRoutine.Main {
+    Arena_Init()
 
-// Dynamic filename generation
-counter = 42
-filename = StringConcat("file_", NumberToString(counter))
-filename = StringConcat(filename, ".txt")
-WriteTextFile(filename, "Generated content")
+    // Basic literal usage
+    WriteTextFile("output.txt", "Hello, AILANG!\n")
 
-// Empty file creation
-WriteTextFile("empty.txt", "")
+    // With variables
+    filename = "data.txt"
+    message = "Processing complete\n"
+    WriteTextFile(filename, message)
+
+    // Dynamic filename generation
+    counter = 42
+    num_str = NumberToString(counter)
+    prefix  = StringConcat("file_", num_str)
+    fname   = StringConcat(prefix, ".txt")
+    WriteTextFile(fname, "Generated content\n")
+
+    // Empty file creation
+    WriteTextFile("empty.txt", "")
+}
+
+RunTask(Main)
 ```
 
-### String Integration with File Operations
+---
 
-File operations work seamlessly with AILANG's string functions:
+## File Reading Operations
+
+### `ReadTextFile(filename)` (Auto-Allocated)
+
+Opens `filename`, determines its size with `lseek`, allocates a buffer of `size + 1` bytes via `mmap`, reads the entire file, NUL-terminates it, closes the descriptor, and returns the buffer pointer (`0` on failure):
 
 ```ailang
-// Building complex filenames
-prefix = "log"
-timestamp = NumberToString(1234567890)
-extension = ".txt"
-filename = StringConcat(prefix, "_")
-filename = StringConcat(filename, timestamp)
-filename = StringConcat(filename, extension)
-WriteTextFile(filename, "Log entry data")
-
-// Content generation
-header = "Report: "
-data = NumberToString(999)
-content = StringConcat(header, data)
-WriteTextFile("report.txt", content)
+content = ReadTextFile("config.txt")
+IfCondition EqualTo(content, 0) ThenBlock: {
+    PrintMessage("Failed to read config.txt\n")
+} ElseBlock: {
+    PrintMessage(content)
+}
 ```
+
+### `ReadTextFile(filename, buffer, max_bytes)` & `ReadBinaryFile(filename, buffer, max_bytes)`
+
+Reads up to `max_bytes` into a caller-allocated buffer and returns the number of bytes read (`< 0` on error):
+
+```ailang
+LibraryImport.Arena
+
+SubRoutine.Main {
+    Arena_Init()
+    buf = Allocate(4096)
+    n = ReadTextFile("input.txt", buf, 4095)
+    IfCondition GreaterEqual(n, 0) ThenBlock: {
+        WRMEM_8(buf, n, 0)   // NUL-terminate
+        PrintMessage(buf)
+    }
+    Deallocate(buf, 4096)
+}
+
+RunTask(Main)
+```
+
+---
 
 ## File System Queries
 
-### FileExists
+### `FileExists`
 
-Checks whether a file exists on the file system:
-
-```ailang
-result = FileExists(filename)
-```
-
-**Parameters:**
-- **filename**: String literal, variable, or expression containing the file path to check
-
-**Return Value:**
-- **1**: File exists and is accessible
-- **0**: File does not exist or is not accessible
-
-**Examples:**
+Checks whether a path exists (`sys_access` with `F_OK`):
 
 ```ailang
-// Basic existence check
 exists = FileExists("config.txt")
-IfCondition EqualTo(exists, 1) ThenBlock {
-    PrintMessage("Config file found")
-} ElseBlock {
-    PrintMessage("Config file missing")
+IfCondition EqualTo(exists, 1) ThenBlock: {
+    PrintMessage("Config file found\n")
+} ElseBlock: {
+    PrintMessage("Config file missing\n")
 }
+```
 
-// Dynamic filename checking
-i = 0
-WhileLoop LessThan(i, 10) {
-    filename = StringConcat("data_", NumberToString(i))
-    filename = StringConcat(filename, ".txt")
-    exists = FileExists(filename)
-    IfCondition EqualTo(exists, 1) ThenBlock {
-        PrintMessage("Found file:")
-        PrintMessage(filename)
+### `FileGetSize` / `GetFileSize`
+
+Returns the size in bytes of an **open file descriptor** `fd` (using `lseek` to `SEEK_END` and restoring offset 0):
+
+```ailang
+fd = FileOpen("report.txt", 0, 0)
+IfCondition GreaterEqual(fd, 0) ThenBlock: {
+    size = FileGetSize(fd)
+    PrintNumber(size)
+    PrintMessage(" bytes\n")
+    FileClose(fd)
+}
+```
+
+---
+
+## Low-Level File Descriptor Operations
+
+For streaming reads, binary appends, or random access, use the descriptor primitives:
+
+| Primitive | Signature | Notes |
+|-----------|-----------|-------|
+| `FileOpen` / `OpenFile` | `FileOpen(path [, flags=0 [, mode=420]])` | Returns `fd` (`< 0` on error). Linux flags: `0` = `O_RDONLY`, `1` = `O_WRONLY`, `2` = `O_RDWR`, `65` = `O_WRONLY\|O_CREAT`, `577` = `O_WRONLY\|O_CREAT\|O_TRUNC`, `1089` = `O_WRONLY\|O_CREAT\|O_APPEND` |
+| `FileRead` | `FileRead(fd, buf, count)` | Returns `bytes_read` (`0` on EOF, `< 0` on error) |
+| `FileWrite` / `WriteBinaryFile` | `FileWrite(fd, buf, count)` | Writes `count` bytes from `buf` to open `fd`; returns `bytes_written` |
+| `FileSeek` | `FileSeek(fd, offset, whence)` | `whence`: `0` = `SEEK_SET`, `1` = `SEEK_CUR`, `2` = `SEEK_END` |
+| `FileClose` / `CloseFile` | `FileClose(fd)` | Closes `fd` |
+
+### Appending to a File
+
+Because `WriteTextFile` truncates the target file, append by opening with `O_WRONLY | O_CREAT | O_APPEND` (`1089` on Linux x86-64):
+
+```ailang
+Function.AppendLine {
+    Input: path: Address
+    Input: line: Address
+    Output: Integer
+    Body: {
+        fd = FileOpen(path, 1089, 420)   // O_WRONLY|O_CREAT|O_APPEND, 0644
+        IfCondition LessThan(fd, 0) ThenBlock: {
+            ReturnValue(-1)
+        }
+        len = StringLength(line)
+        written = FileWrite(fd, line, len)
+        FileClose(fd)
+        ReturnValue(written)
     }
-    i = Add(i, 1)
-}
-
-// Verification after write
-WriteTextFile("test.txt", "content")
-verify = FileExists("test.txt")
-DebugAssert(EqualTo(verify, 1), "File should exist after write")
-```
-
-## Advanced File Operations
-
-### Batch File Creation
-
-Creating multiple files with systematic naming:
-
-```ailang
-// Create numbered series
-i = 0
-WhileLoop LessThan(i, 5) {
-    filename = StringConcat("batch_", NumberToString(i))
-    filename = StringConcat(filename, ".txt")
-    content = StringConcat("File number: ", NumberToString(i))
-    WriteTextFile(filename, content)
-    i = Add(i, 1)
 }
 ```
 
-### File Overwrite Patterns
-
-Safely overwriting files with backups:
-
-```ailang
-// Check before overwrite
-original = "important.txt"
-backup = StringConcat(original, ".backup")
-
-exists = FileExists(original)
-IfCondition EqualTo(exists, 1) ThenBlock {
-    // Create backup (would need ReadTextFile when available)
-    PrintMessage("Original file exists - creating backup recommended")
-}
-
-// Write new content
-WriteTextFile(original, "New content")
-```
-
-### Conditional File Writing
-
-Writing files based on runtime conditions:
-
-```ailang
-mode = "production"
-IfCondition StringEquals(mode, "debug") ThenBlock {
-    WriteTextFile("debug.log", "Debug information")
-} ElseBlock {
-    WriteTextFile("production.log", "Production data")
-}
-```
+---
 
 ## Examples and Patterns
 
-### Pattern 1: Log File Generation
+### Pattern 1: Backup Before Overwrite
+
+```ailang
+Function.BackupAndWrite {
+    Input: path: Address
+    Input: new_content: Address
+    Output: Integer
+    Body: {
+        IfCondition EqualTo(FileExists(path), 1) ThenBlock: {
+            old_data = ReadTextFile(path)
+            IfCondition NotEqual(old_data, 0) ThenBlock: {
+                bak_path = StringConcat(path, ".bak")
+                WriteTextFile(bak_path, old_data)
+            }
+        }
+        WriteTextFile(path, new_content)
+        ReturnValue(FileExists(path))
+    }
+}
+```
+
+### Pattern 2: Log File Generation (Appending Entries)
 
 ```ailang
 Function.Log.WriteEntry {
-    Input: level: String, message: String
+    Input: level: Address
+    Input: message: Address
     Output: Integer
     Body: {
-        timestamp = NumberToString(GetCurrentTime())
-        logline = StringConcat("[", timestamp)
-        logline = StringConcat(logline, "] ")
-        logline = StringConcat(logline, level)
-        logline = StringConcat(logline, ": ")
-        logline = StringConcat(logline, message)
-        logline = StringConcat(logline, "\n")
-        
-        WriteTextFile("application.log", logline)
+        head = StringConcat("[", level)
+        head = StringConcat(head, "] ")
+        body = StringConcat(head, message)
+        line = StringConcat(body, "\n")
+
+        // Open in append mode (1089 = O_WRONLY|O_CREAT|O_APPEND)
+        fd = FileOpen("application.log", 1089, 420)
+        IfCondition LessThan(fd, 0) ThenBlock: {
+            ReturnValue(0)
+        }
+        FileWrite(fd, line, StringLength(line))
+        FileClose(fd)
         ReturnValue(1)
     }
 }
-
-// Usage
-Log.WriteEntry("INFO", "Application started")
-Log.WriteEntry("ERROR", "Database connection failed")
 ```
 
-### Pattern 2: Data Export System
+### Pattern 3: Configuration File Bootstrap
 
 ```ailang
-Function.Export.SaveData {
-    Input: dataset_id: Integer
-    Output: Integer
-    Body: {
-        filename = StringConcat("export_", NumberToString(dataset_id))
-        filename = StringConcat(filename, ".csv")
-        
-        header = "ID,Name,Value\n"
-        data1 = StringConcat(NumberToString(dataset_id), ",Sample,")
-        data1 = StringConcat(data1, NumberToString(100))
-        data1 = StringConcat(data1, "\n")
-        
-        content = StringConcat(header, data1)
-        WriteTextFile(filename, content)
-        
-        // Verify export
-        verify = FileExists(filename)
-        ReturnValue(verify)
+SubRoutine.EnsureConfig {
+    config_file = "app.conf"
+    IfCondition EqualTo(FileExists(config_file), 0) ThenBlock: {
+        c1 = "debug=false\n"
+        c2 = StringConcat(c1, "max_users=100\n")
+        c3 = StringConcat(c2, "timeout=30\n")
+        WriteTextFile(config_file, c3)
+        PrintMessage("Created default configuration file\n")
+    } ElseBlock: {
+        PrintMessage("Using existing configuration file\n")
     }
 }
-
-// Export multiple datasets
-i = 1
-WhileLoop LessThan(i, 6) {
-    result = Export.SaveData(i)
-    IfCondition EqualTo(result, 1) ThenBlock {
-        PrintMessage("Export successful for dataset:")
-        PrintNumber(i)
-    }
-    i = Add(i, 1)
-}
 ```
 
-### Pattern 3: Configuration File Management
+### Pattern 4: Safe File Write with Verification
 
 ```ailang
-// Check for config file, create default if missing
-config_file = "app.conf"
-config_exists = FileExists(config_file)
-
-IfCondition EqualTo(config_exists, 0) ThenBlock {
-    // Create default configuration
-    default_config = "debug=false\n"
-    default_config = StringConcat(default_config, "max_users=100\n")
-    default_config = StringConcat(default_config, "timeout=30\n")
-    
-    WriteTextFile(config_file, default_config)
-    PrintMessage("Created default configuration file")
-} ElseBlock {
-    PrintMessage("Using existing configuration file")
-}
-```
-
-### Pattern 4: Report Generation
-
-```ailang
-Function.Report.Generate {
-    Input: report_type: String
-    Output: Integer
-    Body: {
-        filename = StringConcat(report_type, "_report.txt")
-        
-        header = StringConcat("=== ", report_type)
-        header = StringConcat(header, " REPORT ===\n\n")
-        
-        timestamp = NumberToString(GetTimestamp())
-        dateline = StringConcat("Generated: ", timestamp)
-        dateline = StringConcat(dateline, "\n\n")
-        
-        content = StringConcat(header, dateline)
-        content = StringConcat(content, "Report data goes here...\n")
-        
-        WriteTextFile(filename, content)
-        
-        verify = FileExists(filename)
-        ReturnValue(verify)
-    }
-}
-
-// Generate different report types
-Report.Generate("daily")
-Report.Generate("weekly")
-Report.Generate("monthly")
-```
-
-## Error Handling
-
-### Common File I/O Errors
-
-1. **Permission Denied**: Writing to protected directories
-2. **Disk Full**: Insufficient storage space
-3. **Invalid Paths**: Malformed or inaccessible file paths
-4. **Null Content**: Passing null pointers or uninitialized variables
-
-### Best Practices
-
-1. **Verify After Write**: Always check with `FileExists` after `WriteTextFile`
-2. **Use Absolute Paths**: When possible, construct full paths for clarity
-3. **Handle Empty Content**: Test edge cases with empty strings
-4. **Validate Filenames**: Ensure variables contain valid path strings
-5. **Clean Up**: Remove temporary files when done
-
-### Safe File Operations
-
-```ailang
-// Safe file writing with verification
 Function.Safe.WriteFile {
-    Input: path: String, data: String
+    Input: path: Address
+    Input: data: Address
     Output: Integer
     Body: {
-        // Attempt write
-        WriteTextFile(path, data)
-        
-        // Verify success
-        exists = FileExists(path)
-        IfCondition EqualTo(exists, 1) ThenBlock {
-            PrintMessage("File written successfully:")
+        written = WriteTextFile(path, data)
+        IfCondition LessThan(written, 0) ThenBlock: {
+            PrintMessage("File write failed: ")
             PrintMessage(path)
+            PrintMessage("\n")
+            ReturnValue(0)
+        }
+        IfCondition EqualTo(FileExists(path), 1) ThenBlock: {
             ReturnValue(1)
-        } ElseBlock {
-            PrintMessage("File write failed:")
-            PrintMessage(path)
+        } ElseBlock: {
             ReturnValue(0)
         }
     }
 }
-
-// Usage with error handling
-result = Safe.WriteFile("output.txt", "important data")
-IfCondition EqualTo(result, 0) ThenBlock {
-    PrintMessage("ERROR: Critical file write failed")
-    // Take corrective action
-}
 ```
 
-## Performance Considerations
+---
 
-### Optimization Tips
+## Error Handling & Best Practices
 
-1. **Minimize File Operations**: Batch multiple writes when possible
-2. **Reuse Filename Variables**: Don't rebuild identical paths repeatedly
-3. **String Concatenation Efficiency**: Build strings incrementally
-4. **Avoid Unnecessary Checks**: Don't call `FileExists` unless needed
+1. **Check Return Values**:
+   - `FileOpen` / `FileRead` / `FileWrite` / `WriteTextFile` return negative values (`< 0`) on syscall error.
+   - 1-argument `ReadTextFile(path)` returns `0` (`Null`) on error.
+2. **Import `LibraryImport.Arena` When Building Paths/Strings**:
+   - Functions like `StringSubstring` and `StringTrim` (and `Allocate`/`Deallocate`) require `LibraryImport.Arena` and `Arena_Init()`.
+3. **Always Pair `FileOpen` with `FileClose`**:
+   - Avoid leaking file descriptors in long-running loops.
 
-### Memory Management
-
-```ailang
-// Efficient: Reuse variables
-filename = "base"
-i = 0
-WhileLoop LessThan(i, 100) {
-    // Reuse filename variable
-    filename = StringConcat("data_", NumberToString(i))
-    filename = StringConcat(filename, ".txt")
-    WriteTextFile(filename, "content")
-    i = Add(i, 1)
-}
-
-// Less efficient: Create new variables each time
-i = 0
-WhileLoop LessThan(i, 100) {
-    new_name = StringConcat("data_", NumberToString(i))
-    new_name = StringConcat(new_name, ".txt")
-    WriteTextFile(new_name, "content")
-    i = Add(i, 1)
-}
-```
-
-### File System Considerations
-
-1. **Directory Limits**: Some file systems limit files per directory
-2. **Filename Length**: Keep paths under system limits (typically 255 chars)
-3. **Case Sensitivity**: Consider target file system case handling
-4. **Special Characters**: Avoid problematic characters in filenames
+---
 
 ## Compiler Implementation Notes
 
-The AILANG file I/O system uses system calls for efficient file operations:
-
-- **WriteTextFile**: Uses `open()`, `write()`, `close()` system calls
-- **FileExists**: Uses `access()` system call for existence checking
-- **String Integration**: Seamless pointer passing between string and file functions
-- **Memory Safety**: Automatic cleanup of file handles and buffers
-
-### Error Code Handling
-
-```python
-def compile_write_text_file(self, node):
-    # Compile arguments
-    # ...
-    
-    # System call with error checking
-    self.asm.emit_syscall_write()
-    
-    # Check return value in RAX
-    # Negative values indicate errors
-    # Zero/positive values indicate success
-```
-
-### Path Resolution
-
-The compiler handles different path types:
-
-- **Relative Paths**: Resolved relative to working directory
-- **Absolute Paths**: Used as-is
-- **Dynamic Paths**: Runtime concatenation and resolution
-- **String Variables**: Dereferenced to get actual path string
-
-This manual provides comprehensive coverage of AILANG's file I/O capabilities, enabling developers to build applications that effectively interact with the file system while maintaining code safety and performance.
+All file I/O builtins are lowered directly in `Librarys/Compiler/Compile/Library.CCompileFile.ailang` via `Library.CSysDispatch.ailang`:
+- `WriteTextFile`: `Sys_Open` (`O_WRONLY|O_CREAT|O_TRUNC`, mode `420` = `0644`), inline strlen scan, `Sys_Write`, `Sys_Close`.
+- `ReadTextFile(filename)`: `Sys_Open` (`O_RDONLY`), `Sys_Lseek` (`SEEK_END` then `SEEK_SET`), anonymous `Sys_Mmap` (`size + 1`), `Sys_Read`, NUL-termination byte write, `Sys_Close`.
+- `FileExists`: `Sys_Access` (`F_OK = 0`), converts `0` return to `1` (exists) and non-zero to `0`.

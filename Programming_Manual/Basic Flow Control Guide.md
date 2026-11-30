@@ -34,11 +34,17 @@ Flow control lets your program make similar decisions!
 
 ### Your First Program
 
-Let's start simple:
+Let's start simple. In a real `.ailang` source file, executable statements live inside `SubRoutine.Main` and start with `RunTask(Main)`:
 
 ```ailang
-PrintMessage("Hello, World!\n")
+SubRoutine.Main {
+    PrintMessage("Hello, World!\n")
+}
+
+RunTask(Main)
 ```
+
+*(For brevity, the short examples below show just the statements inside `SubRoutine.Main { ... }`.)*
 
 This program runs from top to bottom. But what if we want to do something more interesting?
 
@@ -696,11 +702,12 @@ Congratulations! You now know the basics of flow control. Here's what to learn n
 
 ### 1. Functions and SubRoutines
 
-Learn how to organize your code into reusable pieces:
+Learn how to organize your code into reusable pieces (note that executable statements in a complete `.ailang` file always live inside a `Function` or `SubRoutine` such as `SubRoutine.Main`, kicked off by `RunTask(Main)`):
 
 ```ailang
-Function.Add {
-    Input: a: Integer, b: Integer
+Function.AddTwo {
+    Input: a: Integer
+    Input: b: Integer
     Output: Integer
     Body: {
         result = Add(a, b)
@@ -715,20 +722,20 @@ Learn how to store and organize data:
 
 ```ailang
 FixedPool.GameScore {
-    "player1": Initialize=0
-    "player2": Initialize=0
-    "highScore": Initialize=0
+    "player1": Initialize=0, CanChange=True
+    "player2": Initialize=0, CanChange=True
+    "highScore": Initialize=0, CanChange=True
 }
 ```
 
 ### 3. Advanced Flow Control
 
 Once you're comfortable with the basics, try:
-- Nested loops
-- Complex conditions with And/Or
-- Try-Catch error handling
+- Nested loops with `BreakLoop` and `ContinueLoop`
+- Complex conditions with `And` / `Or`
+- Multi-way dispatch with `Fork` and `Branch` / `Case` / `Default`
 
-Check out the **Advanced Flow Control Manual** when you're ready!
+Check out **`Advanced Flow Control Patterns.md`** and **`AILANG Flow Control Programming Manual.md`** when you're ready!
 
 ---
 

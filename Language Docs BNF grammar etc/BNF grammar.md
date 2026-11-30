@@ -1,11 +1,19 @@
 # AILANG Language Grammar Specification (BNF)
 # ==============================================
 # The World's First Cache-Aware, Systems Programming Language
-# Formal grammar definition covering all language constructs
+# Formal grammar definition covering language constructs
 # 
-# Version: 2.0
+# Version: 2.4 (Updated for self-hosting compiler ./ailang.x)
 # Author: Sean
-# Date: 2025
+# Date: 2025–2026
+#
+# Implementation Note (./ailang.x):
+# - Active x86-64 declarations: LibraryImport, Import, FixedPool, DynamicPool,
+#   LinkagePool, Function, InlineFunction, ExternalKernelFunction (-kmod),
+#   SubRoutine, Debug, and RunTask(Main) (once at file scope in main file).
+# - Loop*, Combinator, MacroBlock, SecurityContext, ConstrainedType,
+#   InterruptHandler, DeviceDriver, Bootloader, KernelEntry, EveryInterval,
+#   SendMessage, and ReceiveMessage are reserved/unimplemented v2.0 grammar specs.
 # 
 # Grammar Notation:
 # - ::= means "is defined as"
@@ -28,9 +36,11 @@
 
 <declaration> ::= <library_declaration>
                 | <pool_declaration>
-                | <loop_declaration>
                 | <subroutine_declaration>
                 | <function_declaration>
+                | <inline_function_declaration>
+                | <external_kfunc_declaration>
+                | <loop_declaration>
                 | <combinator_declaration>
                 | <macro_block_declaration>
                 | <security_context_declaration>
@@ -46,9 +56,8 @@
 # LIBRARY DECLARATIONS
 # ==============================================
 
-<library_declaration> ::= "LibraryImport" "." <dotted_name> "{" <library_body> "}"
-
-<library_body> ::= { <function_declaration> | <constant_declaration> }
+<library_declaration> ::= "LibraryImport" "." <dotted_name>
+                        | "Import" "." <dotted_name>
 
 <dotted_name> ::= IDENTIFIER { "." IDENTIFIER }
 
@@ -56,10 +65,11 @@
 # POOL DECLARATIONS (Memory Management)
 # ==============================================
 
-<pool_declaration> ::= <pool_type> IDENTIFIER "{" <pool_body> "}"
+<pool_declaration> ::= <pool_type> "." IDENTIFIER "{" <pool_body> "}"
 
 <pool_type> ::= "FixedPool"
               | "DynamicPool"
+              | "LinkagePool"
               | "TemporalPool"
               | "NeuralPool"
               | "KernelPool"
@@ -72,13 +82,17 @@
 
 <subpool_declaration> ::= "SubPool" "." IDENTIFIER "{" { <resource_item> } "}"
 
-<resource_item> ::= STRING ":" [ "Initialize" "-" <expression> ] [ "," <attribute_list> ]
+<resource_item> ::= STRING ":" <attribute_list>
 
-<attribute_list> ::= <attribute> { "," <attribute> }
+<attribute_list> ::= <attribute> { [ "," ] <attribute> }
 
-<attribute> ::= <attribute_name> "-" <expression>
+<attribute> ::= <attribute_name> ( "=" | "-" ) <expression>
 
-<attribute_name> ::= "CanChange"
+<attribute_name> ::= "Initialize"
+                   | "CanChange"
+                   | "Direction"
+                   | "PointerTo"
+                   | "Type"
                    | "CanBeNull"
                    | "Range"
                    | "MaximumLength"
@@ -92,9 +106,13 @@
 
 <function_declaration> ::= "Function" "." <dotted_name> "{" <function_body> "}"
 
-<function_body> ::= [ <input_declaration> ]
+<inline_function_declaration> ::= "InlineFunction" "." <dotted_name> "{" <function_body> "}"
+
+<external_kfunc_declaration> ::= "ExternalKernelFunction" "." <dotted_name> "{" { <input_declaration> } [ <output_declaration> ] "}"
+
+<function_body> ::= { <input_declaration> }
                    [ <output_declaration> ]
-                   [ <body_declaration> ]
+                   <body_declaration>
 
 <input_declaration> ::= "Input" ":" ( "(" <parameter_list> ")" | <parameter> )
 
@@ -104,9 +122,9 @@
 
 <parameter_list> ::= <parameter> { "," <parameter> }
 
-<parameter> ::= IDENTIFIER ":" <type_expression>
+<parameter> ::= IDENTIFIER [ ":" <type_expression> ]
 
-<subroutine_declaration> ::= "SubRoutine" "." <dotted_name> "{" { <statement> } "}"
+<subroutine_declaration> ::= "SubRoutine" "." <dotted_name> "{" ( <body_declaration> | { <statement> } ) "}"
 
 # ==============================================
 # LOOP CONCURRENCY MODEL
@@ -285,15 +303,18 @@
 
 <statement> ::= <assignment>
               | <if_statement>
+              | <fork_statement>
+              | <branch_statement>
               | <while_statement>
+              | <until_statement>
               | <for_statement>
-              | <choose_statement>
               | <try_statement>
               | <print_statement>
               | <return_statement>
               | <break_statement>
               | <continue_statement>
               | <halt_statement>
+              | <debug_statement>
               | <send_message>
               | <receive_message>
               | <every_interval>
@@ -306,28 +327,37 @@
               | <run_task>
               | <run_macro>
 
-<assignment> ::= IDENTIFIER "=" <expression>
+<assignment> ::= <dotted_name> "=" <expression>
+               | IDENTIFIER "@" IDENTIFIER "=" <expression>
+               | <dotted_name> "[" <expression> "]" "=" <expression>
 
 # ==============================================
 # CONTROL FLOW STATEMENTS
 # ==============================================
 
-<if_statement> ::= "IfCondition" <expression> "ThenBlock" "{" { <statement> } "}"
-                  [ "ElseBlock" "{" { <statement> } "}" ]
+<if_statement> ::= "IfCondition" <expression> "ThenBlock" ":" "{" { <statement> } "}"
+                  [ "ElseBlock" ":" "{" { <statement> } "}" ]
+
+<fork_statement> ::= "Fork" <expression> "TrueBlock" ":" "{" { <statement> } "}"
+                     "FalseBlock" ":" "{" { <statement> } "}"
+
+<branch_statement> ::= "Branch" <expression> "{" { <branch_case> } [ <branch_default> ] "}"
+
+<branch_case> ::= "Case" <expression> ":" "{" { <statement> } "}"
+
+<branch_default> ::= "Default" ":" "{" { <statement> } "}"
 
 <while_statement> ::= "WhileLoop" <expression> "{" { <statement> } "}"
 
+<until_statement> ::= "UntilCondition" <expression> "{" { <statement> } "}"
+
 <for_statement> ::= "ForEvery" IDENTIFIER "in" <expression> "{" { <statement> } "}"
-
-<case_option> ::= "CaseOption" STRING ":" <statement>
-
-<default_option> ::= "DefaultOption" ":" <statement>
 
 <try_statement> ::= "TryBlock" ":" "{" { <statement> } "}"
                    { <catch_clause> }
                    [ <finally_clause> ]
 
-<catch_clause> ::= "CatchError" "." IDENTIFIER "{" { <statement> } "}"
+<catch_clause> ::= "CatchError" ":" [ IDENTIFIER ] "{" { <statement> } "}"
 
 <finally_clause> ::= "FinallyBlock" ":" "{" { <statement> } "}"
 
@@ -347,17 +377,17 @@
 # BASIC STATEMENTS
 # ==============================================
 
-<print_statement> ::= "PrintMessage" "(" <expression> ")"
+<print_statement> ::= ( "PrintMessage" | "PrintString" | "PrintNumber" | "PrintHex" | "PrintChar" ) "(" <expression> ")"
 
 <return_statement> ::= "ReturnValue" "(" <expression> ")"
 
-<break_statement> ::= "BreakLoop"
+<break_statement> ::= "BreakLoop" | "ExitLoop"
 
 <continue_statement> ::= "ContinueLoop"
 
-<halt_statement> ::= "HaltProgram" [ "(" STRING ")" ]
+<halt_statement> ::= "HaltProgram" [ "(" [ <expression> ] ")" ]
 
-<run_task> ::= "RunTask" "." <dotted_name> [ "(" <argument_list> ")" ]
+<run_task> ::= "RunTask" "(" <dotted_name> ")"
 
 <run_macro> ::= "RunMacro" "." <dotted_name> "(" [ <argument_list> ] ")"
 
@@ -372,7 +402,7 @@
                          | "Halt"
                          | "Wait"
 
-<inline_assembly> ::= "InlineAssembly" "(" STRING [ "," <assembly_constraints> ] ")"
+<inline_assembly> ::= "InlineAsm" "[" STRING "]"
 
 <assembly_constraints> ::= <assembly_constraint> { "," <assembly_constraint> }
 

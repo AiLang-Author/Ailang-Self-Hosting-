@@ -92,7 +92,7 @@ result = ArrayCreate(size)
 **Parameters:**
 - `size` - Number of elements (capacity)
 
-**Returns:** Address of the new array (or 0 on failure)
+**Returns:** Address of the new `mmap`-backed array buffer
 
 **Examples:**
 ```ailang
@@ -105,20 +105,21 @@ small = ArrayCreate(2)
 // Create large array
 large = ArrayCreate(1000)
 
-// Default size if no argument (implementation-defined, typically 10)
+// Default size if no argument (10 elements)
 default_arr = ArrayCreate()
 ```
 
 **Memory Allocated:**
-- Header: 8 bytes
-- Elements: size × 8 bytes
+- Header: 8 bytes (stores capacity at `[arr + 0]`)
+- Elements: size × 8 bytes (stored at `[arr + 8 + (index × 8)]`)
 - Total: `8 + (size × 8)` bytes
 
 **Important Notes:**
-- Elements are NOT initialized to zero
+- Allocated directly via `mmap` (does not require `LibraryImport.Arena`)
+- Compatible with `ForEvery item in arr { ... }`
+- Elements are zero-initialized by the kernel on fresh anonymous `mmap` pages
 - Array capacity is fixed after creation
 - Must call `ArrayDestroy()` when done
-- Returns 0 if allocation fails
 
 ---
 
@@ -153,7 +154,8 @@ ArraySet(arr, 4, 500)
 name = "Alice"
 ArraySet(arr, 0, name)
 
-hash_table = XSHash.XCreate(16)
+// Store a string hash table (requires LibraryImport.Arrays)
+hash_table = SHash.Create(16)
 ArraySet(arr, 1, hash_table)
 
 // Store results of calculations
@@ -310,15 +312,9 @@ arr = ArrayCreate(10)
 // ... use array ...
 ArrayDestroy(arr)
 
-// Cleanup in error handling
+// Always destroy before returning
 arr = ArrayCreate(100)
-IfCondition EqualTo(arr, 0) ThenBlock: {
-    PrintMessage("Failed to create array")
-    ReturnValue(0)
-}
-
 // ... use array ...
-
 ArrayDestroy(arr)
 ReturnValue(1)
 ```
@@ -522,15 +518,16 @@ Function.StoreUserNames {
 ### Pattern 3: Array of Structures
 
 ```ailang
+// Requires LibraryImport.Arrays
 Function.CreateUserDatabase {
     Output: Address
     Body: {
         users = ArrayCreate(10)
         
-        // Each element is a hash table
+        // Each element is a string hash table
         i = 0
         WhileLoop LessThan(i, 10) {
-            user = XSHash.XCreate(8)
+            user = SHash.Create(8)
             ArraySet(users, i, user)
             i = Add(i, 1)
         }
@@ -548,7 +545,7 @@ Function.DestroyUserDatabase {
         i = 0
         WhileLoop LessThan(i, count) {
             user = ArrayGet(users, i)
-            XSHash.XDestroy(user)
+            SHash.Destroy(user)
             i = Add(i, 1)
         }
         
@@ -561,33 +558,26 @@ Function.DestroyUserDatabase {
 ### Pattern 4: Return Multiple Values
 
 ```ailang
-Function.ParseCSVRow {
+// Requires LibraryImport.Arena (for StringSubstring)
+Function.ParseCSV3 {
     Input: line: Address
     Output: Address
     Body: {
-        // Create array to hold fields
-        fields = ArrayCreate(10)
-        field_count = 0
-        
-        // Parse line and populate array
-        parts = StringSplit(line, ",")
-        parts_count = XArray.XSize(parts)
-        
-        i = 0
-        WhileLoop LessThan(i, parts_count) {
-            part = XArray.XGet(parts, i)
-            ArraySet(fields, field_count, part)
-            field_count = Add(field_count, 1)
-            i = Add(i, 1)
-        }
-        
-        XArray.XDestroy(parts)
+        // Create fixed array to hold 3 comma-separated fields
+        fields = ArrayCreate(3)
+        c1 = StringIndexOf(line, ",", 0)
+        c2 = StringIndexOf(line, ",", Add(c1, 1))
+        total = StringLength(line)
+
+        ArraySet(fields, 0, StringSubstring(line, 0, c1))
+        ArraySet(fields, 1, StringSubstring(line, Add(c1, 1), Subtract(Subtract(c2, c1), 1)))
+        ArraySet(fields, 2, StringSubstring(line, Add(c2, 1), Subtract(Subtract(total, c2), 1)))
         ReturnValue(fields)
     }
 }
 
 // Usage:
-fields = ParseCSVRow("Alice,30,Engineer")
+fields = ParseCSV3("Alice,30,Engineer")
 name = ArrayGet(fields, 0)
 age = ArrayGet(fields, 1)
 job = ArrayGet(fields, 2)
@@ -829,12 +819,13 @@ Function.ParseArguments {
     Input: argv: Address
     Output: Address
     Body: {
-        // Create array to hold arguments
+        // Copy raw char** argv (no 8-byte length header!) into a built-in array
         args = ArrayCreate(argc)
         
         i = 0
         WhileLoop LessThan(i, argc) {
-            arg_ptr = ArrayGet(argv, i)
+            // Raw argv pointers live at argv + (i * 8), NOT ArrayGet(argv, i)
+            arg_ptr = RDMEM_64(argv, Multiply(i, 8))
             ArraySet(args, i, arg_ptr)
             i = Add(i, 1)
         }
@@ -960,18 +951,19 @@ value = MatrixGet(matrix, 1, 1)  // Returns 5
 
 ---
 
-## Comparison with Library Arrays
+## Comparison with Library Arrays (`LibraryImport.Arrays`)
 
-### Built-in Arrays vs XArray
+### Built-in Arrays vs `Array.*` (`Librarys/Library.Array.ailang`)
 
-| Feature | Built-in Arrays | Library.XArrays |
+| Feature | Built-in Arrays (`ArrayCreate`) | `LibraryImport.Arrays` (`Array.Create`) |
 |---------|----------------|-----------------|
-| **Allocation** | Fixed size | Dynamic (auto-resize) |
-| **Performance** | Faster (no overhead) | Slower (extra bookkeeping) |
-| **Bounds Check** | None | Optional |
-| **Memory** | Minimal overhead | Extra metadata (24 bytes) |
-| **API** | 5 simple functions | 15+ functions |
-| **Use Case** | Known size, performance-critical | Unknown size, convenience |
+| **Allocation** | Fixed size (`mmap`) | Dynamic (auto-resize via `Arena`) |
+| **Performance** | Faster (8-byte header, inline codegen) | Function call + 32-byte header |
+| **Bounds Check** | None | Validated in `Array.Get` / `Array.Set` |
+| **Memory** | 8-byte header + `N * 8` | 32-byte header + data buffer |
+| **`ForEvery` Support** | Yes (`ForEvery x in arr`) | No (use `WhileLoop` + `Array.Size`) |
+| **API** | 5 compiler primitives | 25+ methods (`Push`, `Pop`, `Sort`, `Slice`, ...) |
+| **Use Case** | Known size, zero-import buffers | Unknown size, dynamic collections |
 
 ### When to Use Built-in Arrays
 
@@ -979,19 +971,19 @@ value = MatrixGet(matrix, 1, 1)  // Returns 5
 ✅ Performance critical path  
 ✅ Simple fixed-size buffers  
 ✅ Low-level system programming  
-✅ Minimal memory overhead needed
+✅ Iterating with `ForEvery`
 
-### When to Use XArray
+### When to Use `Array.*` (`LibraryImport.Arrays`)
 
 ✅ Size unknown or variable  
 ✅ Frequent push/pop operations  
 ✅ Need automatic resizing  
-✅ Want helper functions (sort, search)  
-✅ Convenience over performance
+✅ Want helper functions (`Array.Sort`, `Array.BinarySearch`, `Array.Slice`)  
+✅ Convenience over raw buffer layout
 
 ### Example Comparison
 
-**Built-in Array:**
+**Built-in Array (no import required):**
 ```ailang
 arr = ArrayCreate(5)
 ArraySet(arr, 0, 10)
@@ -1000,13 +992,14 @@ value = ArrayGet(arr, 0)
 ArrayDestroy(arr)
 ```
 
-**XArray:**
+**`LibraryImport.Arrays` Dynamic Array:**
 ```ailang
-arr = XArray.XCreate(5)
-XArray.XPush(arr, 10)  // Auto-handles index
-XArray.XPush(arr, 20)  // Auto-resizes if needed
-value = XArray.XGet(arr, 0)
-XArray.XDestroy(arr)
+// Requires LibraryImport.Arrays and Arena_Init()
+arr = Array.Create(5)
+Array.Push(arr, 10)   // Auto-handles index
+Array.Push(arr, 20)   // Auto-resizes if needed
+value = Array.Get(arr, 0)
+Array.Destroy(arr)
 ```
 
 ---
@@ -1069,10 +1062,10 @@ XArray.XDestroy(arr)
 
 ## See Also
 
-- **Library.XArrays Manual**: Dynamic arrays with auto-resize
-- **AILANG Memory Management Guide**: Allocate/Deallocate patterns
-- **AILANG String Operations Manual**: String array patterns
-- **Library.HashMap Manual**: Arrays of hash tables
+- **`Library Manuals/arrays_manpage.md`** (`LibraryImport.Arrays`): Dynamic arrays (`Array.*`), stacks, queues, and hash tables
+- **`Memory Management Reference Manual.md`**: `Allocate`/`Deallocate` patterns
+- **`AILANG String Operations and Text Proc.md`**: String array patterns
+- **`Library Manuals/hash_manpage.md`** (`LibraryImport.Hash`): Dynamic hash tables
 
 ---
 

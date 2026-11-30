@@ -1,4 +1,6 @@
-# Process Operations - Quick Integration Guide
+# Process Operations - Quick Integration Guide *(Archived Bootstrap Python-Compiler Note)*
+
+> **Archival Note (`./ailang.x`):** This document describes an early integration patch for the retired Python bootstrap compiler (`ailang_compiler/ailang_compiler.py`, `process_ops.py`) and uses pre-self-hosting `.ail` syntax (`Program ... Main ... If ... Then ... End`). In the self-hosting AILang compiler (`./ailang.x`), use **`SystemCall(...)`**, **`ProcessExit(...)`**, and **`Exit(...)`** as documented in **`Programming_Manual/Process and Syscall Manual.md`**.
 
 ## File: `ailang_compiler/ailang_compiler.py`
 

@@ -13,9 +13,9 @@
 Regular **AILang**. No Verilog dialect, no `always`, no wires in source.
 
 ```bash
-./ailang.x ailang_cli.ailang ailang_hdl.x          # rebuild CLI once
-./ailang_hdl.x -hdl mychip.ailang out/mychip
-# → out/mychip.v .nl.json .sdc .ys .pins
+./ailang.x -hdl mychip.ailang out/mychip
+# Optional flags: -period <ns>, -board <profile>, -bind <map>, --list-boards
+# → out/mychip.v .nl.json .sdc .ys .pins (plus .pcf/.xdc/.cst when -board is set)
 #    out/mychip.blif is written when you run: yosys -s out/mychip.ys
 yosys -s out/mychip.ys
 ```
@@ -101,11 +101,12 @@ Branch App.mode {
 - **Same** target in every case (and Default)
 - Case keys must be **number literals**
 
-If you need free-form multi-stmt cases, that is not table-lowered yet — restructure to a table or wait for growth.
+If a `Branch` does not match the single-target constant LUT form, the backend falls back to sequential branch lowering (`CompileStmtHDL_BranchSeq`), though LUT form remains preferred for compact hardware tables.
 
-### Arithmetic / compare (calls)
+### Arithmetic / bitwise / compare (calls)
 
-`Add`, `Subtract`, `Multiply`, `Divide`,  
+`Add`, `Subtract`, `Multiply`, `Divide`, `Modulo`, constant `Power`,  
+`BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `BitwiseNot`, `LeftShift`, `RightShift`,  
 `EqualTo`, `NotEqual`, `LessThan`, `GreaterThan`, `LessEqual`, `GreaterEqual`,  
 `And`, `Or`, `Not`
 
@@ -209,7 +210,7 @@ IfCondition EqualTo(App.mode, 0) ThenBlock: {
 | **Stream ports** | sockets/files | Name convention: `in_data`/`in_valid` → inputs; `in_ready` → output; `out_data`/`out_valid` → outputs; `out_ready` → input |
 | **LinkagePool attrs** | Full attr children | Not in HDL subset |
 | **String `Initialize`** | OK | **Error** (no string heap on chip) |
-| **PrintMessage / PrintNumber** | stdout | **No-ops** (ignored) |
+| **PrintMessage / PrintNumber** | stdout | Synthesizes hardware `print_data`/`print_valid`/`print_ready` stream channel (print ROM + `itoa` queue) |
 | **User function calls** | Normal | **Instance hierarchy** — callee must appear **before** call site in the file; arity must match `Input:` ports; result via `result` port |
 | **`Output: Integer`** | Type only | Becomes port **`result`** (fixed name) |
 | **`IfCondition`** | Full control | Seq if markers; **do not** use for dense multi-way — use **`Branch`** |
@@ -239,7 +240,6 @@ Update this table whenever ModulesHDL gains a feature.
 | `dev/hdl_smoke.ailang` | Dogfood: Inc, ROM index, if-LUT, skid stream |
 | `dev/hdl_templates/` | Copy-paste chips (skid stream) |
 | `docs/compiler/10_HDL_BACKEND.md` | Compiler architecture |
-| `claude-memory/project_ailang_hdl.md` | Agent notes / grind order |
 | `claude-memory/project_ailang_hdl.md` | Agent notes / grind priorities |
 
 ---

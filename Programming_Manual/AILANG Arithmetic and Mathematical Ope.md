@@ -103,19 +103,17 @@ IfCondition NotEqual(divisor, 0) ThenBlock: {
 
 ```ailang
 result = Modulo(a, b)
+result = (a % b)
 ```
 
-Modulo has no infix symbol — `^` is Power in AILang. Use the function
-form. With compound assignment use `/=/`:
+Modulo supports both the named `Modulo(a, b)` form and parenthesized infix `(a % b)`:
 
 ```ailang
 remainder = Modulo(17, 5)    // → 2
+remainder = (17 % 5)         // → 2
 Modulo(20, 4)                // → 0   (exact)
 Modulo(-17, 5)               // → -2  (sign follows dividend)
 Modulo(17, -5)               // → 2
-
-// Compound assignment
-i /=/ 8                      // i = Modulo(i, 8)
 ```
 
 ### Power / Exponentiation
@@ -140,18 +138,17 @@ For XOR, use `BitwiseXor(a, b)` — there is no infix XOR operator.
 
 ---
 
-## Compound Assignment
+## Compound Assignment *(Planned — Not Yet Implemented)*
+
+> **Compiler Status:** Compound assignment operators (`+=`, `-=`, `*=`, `/=`, `/=/`) are **not yet implemented** in `./ailang.x`. Write explicit reassignment today:
 
 ```ailang
-i += 1         // i = Add(i, 1)
-i -= 1         // i = Subtract(i, 1)
-i *= 2         // i = Multiply(i, 2)
-i /= 2         // i = Divide(i, 2)
-i /=/ 8        // i = Modulo(i, 8)
+i = Add(i, 1)        // or: i = (i + 1)
+i = Subtract(i, 1)   // or: i = (i - 1)
+i = Multiply(i, 2)   // or: i = (i * 2)
+i = Divide(i, 2)     // or: i = (i / 2)
+i = Modulo(i, 8)     // or: i = (i % 8)
 ```
-
-Compound assignment is a **statement only** — it cannot appear inside
-an expression or condition.
 
 ---
 
@@ -342,10 +339,10 @@ Integer `Power` is unrelated (integer exponent, non-negative).
 
 ## See Also
 
-`AILang Operators Reference` — complete operator table, infix rules,
-bitwise operations, compound assignment  
-`AILang Language Introduction` — type system, numeric types  
-`Library.StringUtils` — `StringToInt` for parsing
+`Ailang Operator's Refrence Guide.md` — complete operator table, infix rules,
+bitwise operations  
+`Intro To Ailang Programming.md` — type system, numeric types  
+`LibraryImport.StringUtils` (`Librarys/Library.StringUtils.ailang`) — `StringToInt` for parsing (or built-in `StringToNumber`)
 
 ---
 

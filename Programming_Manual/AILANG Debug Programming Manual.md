@@ -48,10 +48,10 @@ AILANG uses a hierarchical debug level system (0-4). Higher levels include all f
 | Level | Name | Features | Use Case |
 |-------|------|----------|----------|
 | 0 | Production | All debug code stripped | Release builds |
-| 1 | Basic | `DebugAssert` only | Testing, QA |
-| 2 | Trace | + `Debug` blocks (level 1-2) | Development |
-| 3 | Detailed | + Memory inspection, level 3 blocks | Complex debugging |
-| 4 | Full | + Breakpoints, all blocks | Deep investigation |
+| 1 | Basic | `DebugAssert` + `Debug` blocks (`level=1`) | Testing, QA |
+| 2 | Trace | + `Debug` blocks (`level=1..2`) | Development |
+| 3 | Detailed | + `DebugMemory.Dump`, `level=3` blocks | Complex debugging |
+| 4 | Full | + `DebugBreak` (`INT3`), all blocks | Deep investigation |
 
 ### Level Details
 
@@ -62,14 +62,13 @@ AILANG uses a hierarchical debug level system (0-4). Higher levels include all f
 - Use for all production releases
 
 **Level 1 (Basic)**
-- `DebugAssert` statements are active
+- `DebugAssert` statements and `Debug(..., level=1)` blocks are active
 - Assertions halt program on failure with message
 - Minimal performance impact (~1-2%)
 - Use for testing and quality assurance
 
 **Level 2 (Trace)**
 - Debug blocks with `level=1` and `level=2` execute
-- Function entry/exit tracing available
 - Variable inspection points active
 - Use during active development
 
@@ -93,26 +92,26 @@ AILANG uses a hierarchical debug level system (0-4). Higher levels include all f
 
 ```bash
 # Production build (level 0, default)
-./compiler.x program.ailang
+./ailang.x program.ailang
 
 # Basic debugging (level 1)
-./compiler.x -D program.ailang
-./compiler.x -D1 program.ailang
+./ailang.x -D program.ailang
+./ailang.x -D1 program.ailang
 
 # Trace debugging (level 2)
-./compiler.x -D2 program.ailang
+./ailang.x -D2 program.ailang
 
 # Detailed debugging (level 3)
-./compiler.x -D3 program.ailang
+./ailang.x -D3 program.ailang
 
 # Full debugging (level 4)
-./compiler.x -D4 program.ailang
+./ailang.x -D4 program.ailang
 
 # Enable performance profiling
-./compiler.x -P program.ailang
+./ailang.x -P program.ailang
 
 # Combine flags
-./compiler.x -D2 -P program.ailang
+./ailang.x -D2 -P program.ailang
 ```
 
 ### Console Commands
@@ -352,8 +351,8 @@ Function.CriticalOperation {
 ### Usage with GDB
 
 ```bash
-# Compile with full debug
-./compiler.x -D4 program.ailang -o program.x
+# Compile with full debug (2nd positional arg sets output path; no -o flag)
+./ailang.x -D4 program.ailang program.x
 
 # Run under GDB
 gdb ./program.x
@@ -628,7 +627,6 @@ Function.DiagnoseIssue {
         // Full debug for problem area
         Debug("problem_area", level=4) {
             PrintMessage("=== ENTERING PROBLEM AREA ===\n")
-            DebugInspect.Variables()
             DebugBreak("investigate")
         }
         
@@ -664,7 +662,7 @@ Function.DiagnoseIssue {
 - Level 0: No additional memory
 - Level 1-2: Minimal (string literals for messages)
 - Level 3+: Additional buffers for memory tracking
-- With `-P`: Perf slot storage (~32 bytes per marker)
+- With `-P`: `DebugPerf.Start` pushes the 64-bit `RDTSC` timestamp onto the CPU stack (`PUSH RAX`) and `DebugPerf.End` pops it (`POP RCX`), so every `Start` must be paired with an `End` in the same stack frame (and properly nested).
 
 ---
 
@@ -675,9 +673,7 @@ Function.DiagnoseIssue {
 ```
 Librarys/Compiler/Debug/
 ├── Library.CDebugTypes.ailang      # State and constants
-├── Library.CCompileDebug.ailang    # Compile DEBUG_* nodes
-└── X86/
-    └── Library.CEmitDebugX86.ailang # INT3, RDTSC, NOP
+└── Library.CCompileDebug.ailang    # Compile DEBUG_* nodes (INT3, RDTSC, Dump, Assert)
 ```
 
 ### AST Node Types
@@ -686,8 +682,12 @@ Librarys/Compiler/Debug/
 |-----------|-------|-------------|
 | DEBUG_BLOCK | 900 | Debug block with body |
 | DEBUG_ASSERT | 901 | Assertion statement |
-| DEBUG_TRACE | 902 | Trace point |
-| DEBUG_BREAK | 903 | Breakpoint |
+| DEBUG_TRACE | 902 | Trace point (unimplemented in parser) |
+| DEBUG_BREAK | 903 | Breakpoint (`INT3`) |
+| DEBUG_MEMORY | 904 | Memory dump / leak stub |
+| DEBUG_PERF | 905 | `RDTSC` performance markers |
+| DEBUG_INSPECT | 906 | Scope inspection (reserved) |
+| DEBUG_CONTROL | 907 | Runtime debug control (reserved) |
 
 ### Token Types
 
@@ -734,8 +734,9 @@ CC                  ; INT3
 
 **DebugPerf.Start:**
 ```
-0F 31              ; RDTSC (EDX:EAX = timestamp)
-; Store to perf slot
+0F A2              ; CPUID (serialize)
+0F 31              ; RDTSC (EDX:EAX = timestamp -> RAX)
+50                 ; PUSH RAX (saved on stack until matching DebugPerf.End)
 ```
 
 ---

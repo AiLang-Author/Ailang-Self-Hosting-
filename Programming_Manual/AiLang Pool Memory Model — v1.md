@@ -1,61 +1,47 @@
 # AiLang Pool Memory Model — v1.0
 
+> **Implementation Status (`./ailang.x`):**
+> - This document is an early **v1.0 design specification** for an ownership-tracked actor pool memory model (`SharedPool`, `StackPool`, `RegionPool`, `PoolAlloc`/`PoolFree`/`PoolBorrow`, and `-Ounsafe` are **not** implemented in `./ailang.x`).
+> - **Important correction to the historical note in §0.1 below:** In the current self-hosting compiler (`./ailang.x`), **`FixedPool` variables ARE globally accessible across `_start`, `SubRoutine`s, and `Function`s** via the global `R15` pool table register (`Scope_SaveAndClear` preserves all `VarType.POOL` entries across function boundaries).
+> - For the current production memory and pool implementation (`FixedPool`, `LinkagePool`, `Allocate`/`Deallocate`), see **`Memory Management Reference Manual.md`** and **`LinkagePool_Pointers Reference Manual.md`**.
+
 ## 0. Scope
 This document specifies AiLang’s **Pool Memory Model**: allocation, ownership, lifetimes, concurrency, and safety guarantees. Pools are a **language primitive** and replace raw `malloc`/`free` and global heap models.
 
 ---
 
+### 0.1 Historical Note: Early Prototype Context Isolation *(Superseded in Self-Hosted Compiler)*
 
-WARNING !!!!! READ THE FOLLOWING WARNING !!!!!
+*(Note: In an early prototype interpreter/compiler, functions had isolated pool tables and could not read `MainPool.shared_var`. In the current self-hosted `./ailang.x` compiler, `FixedPool` is global via `R15` and accessible from both `Function`s and `SubRoutine`s, though passing explicit parameters or `LinkagePool` pointers to `Function`s remains good practice for modularity.)*
 
-AILANG Memory Model Documentation
-markdown### Memory Isolation by Design
-
-AILANG implements deliberate memory isolation between execution contexts:
-
-1. **Main Context Pool**: Variables declared in FixedPool are accessible to Main/SubRoutines
-2. **Function Context Pool**: Functions get their own isolated pool table
-3. **No Shared Memory By Default**: This prevents:
-   - Buffer overflows corrupting unrelated data
-   - Use-after-free bugs crossing context boundaries  
-   - Race conditions in concurrent code
-   - Stack corruption from function calls
-
-### Data Sharing Patterns
-
-#### ✓ Correct: Parameter Passing
+#### ✓ Parameter Passing
 ```ailang
 Function.ProcessData {
-    Input: data_ptr: Integer
+    Input: data_ptr: Address
     Body: {
         // Use passed pointer explicitly
     }
 }
-✓ Correct: Message Passing
-ailangSendMessage.Channel { data }
-ReceiveMessage.Channel { ProcessData(data) }
-✗ Incorrect: Assuming Shared Pool Access
-ailang// This won't work - functions can't see Main's pool
-Function.BadAccess {
-    value = MainPool.shared_var  // Returns 0!
+```
+
+#### ✓ Global `FixedPool` Access (Supported in `./ailang.x`)
+```ailang
+FixedPool.MainPool {
+    "shared_var": Initialize=42, CanChange=True
 }
-Rationale
-This design eliminates entire categories of bugs:
 
-No accidental data sharing
-Clear ownership semantics
-Predictable memory lifecycle
-Safe concurrent execution potential
+Function.ReadShared {
+    Output: Integer
+    Body: {
+        // Valid in ./ailang.x: R15 is preserved across all Function and SubRoutine calls
+        ReturnValue(MainPool.shared_var)
+    }
+}
+```
 
+---
 
-This is similar to Rust's ownership model or Erlang's process isolation - modern language design that learned from C's mistakes. The fact that you have to explicitly pass data between contexts makes the data flow clear and auditable.
-
-The Redis server now works perfectly because we're following the proper pattern - Main owns the store, and passes it explicitly to functions that need it. No hidden shared state, no mysterious corruption.
-
-
-
-
-## 1. Philosophy
+## 1. Philosophy (v1.0 Ownership Spec)
 - **Explicit, not implicit**: All memory lives in named pools.  
 - **Deterministic**: Pools control lifetime, allocation policy, and capacity.  
 - **Safe**: Ownership transfer is tracked; no dangling pointers.  
@@ -64,139 +50,90 @@ The Redis server now works perfectly because we're following the proper pattern 
 
 ---
 
-## 2. Pool Types
+## 2. Pool Types (v1.0 Spec vs Current Compiler)
 
-| Pool Type          | Description                                                                |
-|--------------------|----------------------------------------------------------------------------|
-| **FixedPool**      | Pre-allocated, constant capacity. Fastest, predictable footprint.          |
-| **DynamicPool**    | Grows on demand up to a maximum. Allocations may trigger expansion.        |
-| **SharedPool**     | Multiple actors share access with atomic counters for safe concurrency.    |
-| **StackPool**      | LIFO allocation/free pattern. Ideal for recursive or temporary workloads.  |
-| **RegionPool**     | Allocations freed en masse when region is reset; no per-object free.       |
+| Pool Type          | v1.0 Spec Description                                                      | Current `./ailang.x` Status |
+|--------------------|----------------------------------------------------------------------------|-----------------------------|
+| **FixedPool**      | Pre-allocated, constant capacity. Fastest, predictable footprint.          | **Implemented** (`R15` global table; `-hdl` supports `MaximumLength`/`ElementType`) |
+| **DynamicPool**    | Grows on demand up to a maximum. Allocations may trigger expansion.        | **Implemented as `FixedPool` alias** on x86-64 (use `LibraryImport.Arrays` for dynamic growth) |
+| **LinkagePool**    | Typed heap structs with `@` field access and `Direction=` contracts.       | **Implemented** (via `AllocateLinkage` / `FreeLinkage`) |
+| **SharedPool**     | Multiple actors share access with atomic counters for safe concurrency.    | Unimplemented proposal |
+| **StackPool**      | LIFO allocation/free pattern. Ideal for recursive or temporary workloads.  | Unimplemented proposal |
+| **RegionPool**     | Allocations freed en masse when region is reset; no per-object free.       | Provided by `LibraryImport.Arena` (`Arena_Reset()`, `Arena_ScratchBegin`/`End`) |
 
 ---
 
-## 3. Pool Declaration
+## 3. Proposed Pool Declaration (Design Spec)
 
 ```ailang
 FixedPool.Messages {
-  "buffer": ElementType-Byte, MaximumLength-1024,
-  "slots": ElementType-Address, MaximumLength-32,
-  "policy": Initialize-"zero"
+  "buffer": ElementType=Byte, MaximumLength=1024
+  "slots": ElementType=Address, MaximumLength=32
+  "policy": Initialize="zero"
 }
-Each field declares element type, capacity, and optional init policy.
+```
+- Each field declares element type, capacity, and optional init policy.
+- Pools are declared at top-level file scope.
 
-Pools may be nested or global.
-
-Default init policy is undefined; explicit policies include "zero", "pattern", "lazy".
-
-4. Allocation & Free
-ailang
-Copy code
+## 4. Proposed Allocation & Free (Design Spec)
+```ailang
 msg = PoolAlloc(Messages.slots)
 PoolFree(Messages.slots, msg)
-PoolAlloc(pool) returns an owned object (pointer, slice, or struct).
+```
+- `PoolAlloc(pool)` returns an owned object (pointer, slice, or struct).
+- `PoolFree(pool, obj)` returns memory to the pool.
+- *(In `./ailang.x` today, use `Allocate(size)` / `Deallocate(ptr, size)` or `AllocateLinkage(LinkagePool.T)` / `FreeLinkage(ptr, LinkagePool.T)`.)*
 
-PoolFree(pool, obj) returns memory to the pool.
+## 5. Proposed Ownership Semantics
+- Exactly one owner per object at a time.
+- Ownership may transfer via:
+  - `LoopSend` (move semantics).
+  - `PoolBorrow` (read-only access, cannot escape scope).
 
-Ownership rules apply: after free, the variable is invalid.
+## 6. Proposed Safety Policies
+- **Bounds Checking**: Proposed runtime bounds checking (not active on x86-64; `-Ounsafe` is not a CLI flag in `./ailang.x`).
+- **Init Policy**: `Initialize=0` ensures deterministic start state.
+- **Debug Integration**: `DebugMemory.Dump(addr, size, "label")` is active at `-D3`/`-D4`.
 
-5. Ownership Semantics
-Exactly one owner per object at a time.
+## 7. Proposed Concurrency Integration
+Pools in the v1.0 actor proposal were designed to integrate with `LoopActor`:
 
-Ownership may transfer via:
-
-LoopSend (move semantics).
-
-PoolBorrow (read-only access, cannot escape scope).
-
-Use-after-free and double-free are compile-time errors if detectable, runtime asserts if dynamic.
-
-6. Safety Policies
-Bounds Checking: Pool arrays are bounds-checked at runtime unless compiled with -Ounsafe.
-
-Init Policy: Initialize-"zero" ensures deterministic start state.
-
-Debug Integration: DebugMemory.Watch(pool) can detect leaks, buffer overruns, and invalid frees.
-
-7. Concurrency Integration
-Pools are actor-aware:
-
-FixedPool may be local to a loop/actor.
-
-SharedPool uses atomic ops to allow concurrent alloc/free.
-
-Pool operations are cooperative; contention does not block OS threads.
-
-8. Example: Actor Mailbox with Pool
-ailang
-Copy code
+```ailang
 FixedPool.Mailbox {
-  "msgs": ElementType-Text, MaximumLength-128,
-  "policy": Initialize-"zero"
+  "msgs": ElementType=Text, MaximumLength=128
+  "policy": Initialize="zero"
 }
 
 LoopActor.Logger {
   LoopReceive m {
-    case "log": 
+    case "log":
       slot = PoolAlloc(Mailbox.msgs)
       StoreString(slot, m)
-      PrintMessage("Logged:"); PrintMessage(m)
+      PrintMessage("Logged:")
+      PrintMessage(m)
       PoolFree(Mailbox.msgs, slot)
   }
 }
-9. Example: Buffer Reuse with Zero-Copy
-ailang
-Copy code
+```
+
+## 8. Proposed Buffer Reuse with Zero-Copy
+```ailang
 FixedPool.Network {
-  "frames": ElementType-Byte, MaximumLength-8192,
-  "policy": Initialize-"pattern", Pattern-0xAA
+  "frames": ElementType=Byte, MaximumLength=8192
+  "policy": Initialize="pattern"
 }
 
 LoopActor.Net {
   LoopReceive packet {
-    case data: 
+    case data:
       buf = PoolAlloc(Network.frames)
-      MemoryCopy(buf, data, Length(data))
-      LoopSend(Consumer, buf)   # Ownership transfers here
+      MemoryCopy(buf, data, StringLength(data))
+      LoopSend(Consumer, buf)   // Ownership transfers here
   }
 }
-10. Error Handling
-Exhaustion:
+```
 
-PoolAlloc on a full pool → returns null/invalid sentinel.
-
-With policy:"block", sender yields until free space is available.
-
-Misuse:
-
-Freeing non-owned memory → runtime assertion.
-
-Borrow escape → compile-time error.
-
-11. Performance Guidance
-Prefer FixedPool for hot paths; avoids fragmentation.
-
-Use RegionPool for batch workloads (parse trees, temp structures).
-
-Shared pools should be sized to minimize contention.
-
-Align pool element sizes to cache lines for better throughput.
-
-12. Conformance Checklist
- Allocation/deallocation is O(1).
-
- Bounds are enforced.
-
- Ownership transfer invalidates sender’s reference.
-
- Pools integrate with DebugMemory facilities.
-
- Exhaustion is deterministic (no hidden GC).
-
-13. Future Extensions
-Pool Profiles: Predefined configs for common use (e.g. network buffers).
-
-NUMA Pools: Node-aware allocation for multi-socket systems.
-
-Persistent Pools: Backed by memory-mapped files.
+## 9. Performance Guidance
+- Prefer `FixedPool` for hot-path global scalars/pointers (`MOV RAX, [R15 + offset]`).
+- Use `LibraryImport.Arena` (`Arena_Reset()`, `Arena_ScratchBegin()` / `Arena_ScratchEnd()`) for batch/region workloads.
+- Align large buffer allocations to 64-byte cache lines for throughput.

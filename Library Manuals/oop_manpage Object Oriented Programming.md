@@ -104,7 +104,7 @@ SubRoutine.Main {
     OOP.ObjectSet(dog, "sound", "Woof")
     OOP.ObjectSet(dog, "breed", "Labrador")
 
-    args = TArray.TCreate(0)
+    args = Array.Create(0)
     OOP.MethodCall(dog, "speak", args)   // Rex says Woof
     OOP.MethodCall(dog, "fetch", args)   // Fetching!
 
@@ -264,13 +264,13 @@ obj = OOP.ObjectNewInit(class_name, init_args)
 ```
 
 Allocate a new instance and call `__init__` on it if the method
-exists. `init_args` is a `TArray` of arguments to pass (not
+exists. `init_args` is an `Array` (`Array.Create`) of arguments to pass (not
 including `self`). Returns the object or `0` on failure.
 
 ```ailang
-args = TArray.TCreate(2)
-TArray.TPush(args, name_ptr)
-TArray.TPush(args, year)
+args = Array.Create(2)
+Array.Push(args, name_ptr)
+Array.Push(args, year)
 car = OOP.ObjectNewInit("Car", args)
 ```
 
@@ -324,7 +324,7 @@ Returns `1` if the field exists on the object (even if its value is
 result = OOP.MethodCall(obj, method_name, args)
 ```
 
-Call a method on an object. `args` is a `TArray` of arguments (not
+Call a method on an object. `args` is an `Array` (`Array.Create`) of arguments (not
 including `self` — `self` is passed automatically as the first
 argument). Walks the inheritance chain to find the method. Prints
 an error and returns `0` if the method is not found.
@@ -332,11 +332,11 @@ an error and returns `0` if the method is not found.
 Supports 0–5 arguments. For more than 5, only the first 5 are passed.
 
 ```ailang
-args = TArray.TCreate(0)
+args = Array.Create(0)
 OOP.MethodCall(car, "start", args)
 
-args2 = TArray.TCreate(1)
-TArray.TPush(args2, speed)
+args2 = Array.Create(1)
+Array.Push(args2, speed)
 OOP.MethodCall(car, "accelerate", args2)
 ```
 
@@ -384,7 +384,7 @@ Function.SportsCar_Start {
     Output: Integer
     Body: {
         // Call Car's start first
-        args = TArray.TCreate(0)
+        args = Array.Create(0)
         OOP.SuperCall(self, "SportsCar", "start", args)
         // Then do SportsCar-specific startup
         PrintMessage("Turbo engaged\n")
@@ -401,8 +401,8 @@ Function.SportsCar_Start {
 |----------|---------|
 | `OOP.ObjectClass(obj)` | Class name string of this object |
 | `OOP.ObjectIsInstance(obj, class_name)` | `1` if obj is an instance of class or any subclass |
-| `OOP.ClassGetFields(class_name)` | `XArray` of field name strings |
-| `OOP.ClassGetMethods(class_name)` | `XArray` of method name strings |
+| `OOP.ClassGetFields(class_name)` | `Array` of field name strings |
+| `OOP.ClassGetMethods(class_name)` | `Array` of method name strings |
 | `OOP.ClassGetParent(class_name)` | Parent class name or `0` |
 | `OOP.ClassExists(class_name)` | `1` if class is registered |
 
@@ -426,7 +426,7 @@ This is appropriate for high-level modeling code — it is not
 appropriate for hot paths, tight loops, or systems code.
 
 For performance-critical objects, use `LinkagePool` instead —
-field access is a single `[R15 + offset]` instruction with no
+field access via `ptr@field` is a direct `[ptr + offset]` memory load with no
 hash table overhead. `Library.OOP` is the right choice when the OOP
 model matters more than raw speed.
 

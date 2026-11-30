@@ -78,8 +78,8 @@ IfCondition GreaterThan(score, 90) ThenBlock: {
     PrintMessage("Excellent!")
 }
 
-// If-else
-IfCondition EqualTo(status, "active") ThenBlock: {
+// If-else (use StringEquals for string content, EqualTo for integers/addresses)
+IfCondition StringEquals(status, "active") ThenBlock: {
     ProcessRequest()
 } ElseBlock: {
     PrintMessage("Account inactive")
@@ -183,7 +183,7 @@ WhileLoop LessThan(i, 10) {
 done = False
 WhileLoop Not(done) {
     result = ProcessNext()
-    IfCondition EqualTo(result, "complete") ThenBlock: {
+    IfCondition StringEquals(result, "complete") ThenBlock: {
         done = True
     }
 }
@@ -200,132 +200,136 @@ WhileLoop LessThan(row, height) {
 }
 ```
 
-### ForEvery (Collection Iteration)
+### ForEvery (Built-In `ArrayCreate` Iteration)
 
-Iterate over collections:
+Iterate over arrays allocated with the compiler builtin `ArrayCreate(count)`:
 
 ```ailang
-ForEvery item in collection {
+ForEvery item in arr {
     // process each item
 }
 ```
 
+> **Important Constraint:** On x86-64, `ForEvery` expects the memory layout of built-in `ArrayCreate(n)` buffers (`[length: 8][elem0: 8][elem1: 8]...`). Do **not** pass a `LibraryImport.Arrays` (`Array.Create`) handle to `ForEvery` — `Array.Create` uses a 32-byte struct header (`[magic][capacity][size][data_ptr]`) and must be iterated with a `WhileLoop` using `Array.Size(a)` and `Array.Get(a, i)`.
+
 **Example:**
 ```ailang
-ForEvery user in active_users {
-    SendNotification(user)
-    UpdateLastSeen(user)
+active_users = ArrayCreate(3)
+ArraySet(active_users, 0, 101)
+ArraySet(active_users, 1, 102)
+ArraySet(active_users, 2, 103)
+
+ForEvery user_id in active_users {
+    SendNotification(user_id)
+    UpdateLastSeen(user_id)
 }
+ArrayDestroy(active_users)
 ```
 
-### Loop Control (Workarounds)
+### Loop Control (`BreakLoop` and `ContinueLoop`)
 
-Since BreakLoop and ContinueLoop are not yet implemented, use these patterns:
+`BreakLoop` (alias `ExitLoop`) and `ContinueLoop` are built directly into the compiler:
 
-**Break Pattern:**
+**`BreakLoop` Example:**
 ```ailang
 i = 0
-should_continue = True
-WhileLoop And(LessThan(i, 100), should_continue) {
-    IfCondition EqualTo(data[i], target) ThenBlock: {
-        PrintMessage("Found!")
-        should_continue = False  // This breaks the loop
+WhileLoop LessThan(i, 100) {
+    IfCondition EqualTo(ArrayGet(data, i), target) ThenBlock: {
+        PrintMessage("Found!\n")
+        BreakLoop
     }
     i = Add(i, 1)
 }
 ```
 
-**Continue Pattern:**
+**`ContinueLoop` Example:**
 ```ailang
 i = 0
 WhileLoop LessThan(i, 10) {
     i = Add(i, 1)
-    
-    // Skip even numbers (continue effect)
+    // Skip even numbers
     IfCondition EqualTo(Modulo(i, 2), 0) ThenBlock: {
-        // Empty block - skip to next iteration
-    } ElseBlock: {
-        // Process odd numbers only
-        ProcessOdd(i)
+        ContinueLoop
     }
+    ProcessOdd(i)
 }
 ```
 
+*(For exiting multiple nested loops at once, use a boolean flag in the outer loop condition such as `WhileLoop And(LessThan(i, 100), should_continue)`.)*
+
 ## Advanced Flow Control
 
+### Try-Catch Syntax *(Parser Stub — No Runtime Exceptions)*
 
-
-### Try-Catch Exception Handling
+> **Warning:** While `TryBlock:` / `CatchError:` / `FinallyBlock:` is accepted by the parser, the x86-64 code generator (`CompileStmt_Try` in `Library.CCompileStmt.ailang`) does **not** implement runtime exceptions or error throwing. It executes `TryBlock`, **unconditionally jumps over `CatchError`**, and runs `FinallyBlock`. Always use explicit return codes (`0` / `-1`) and `IfCondition` for real error handling.
 
 ```ailang
+// Parser syntax (note colons after TryBlock, CatchError, and FinallyBlock):
 TryBlock: {
-    // risky operations
     result = DangerousOperation()
-} CatchError.DivisionError {
-    // handle division errors
-    result = 0
-} CatchError.GeneralError {
-    // handle other errors
+} CatchError: {
+    // WARNING: Unreachable in current x86-64 codegen
     result = -1
 } FinallyBlock: {
-    // cleanup - always executes
     CloseResources()
 }
 ```
 
-### EveryInterval (Timer-based)
+### EveryInterval *(Reserved Keyword — Not Implemented)*
 
-```ailang
-EveryInterval Seconds-5 {
-    // executes every 5 seconds
-    UpdateStatus()
-}
-
-EveryInterval Minutes-1 {
-    // executes every minute
-    SaveCheckpoint()
-}
-```
+> **Compiler Status:** `EveryInterval` exists in the keyword table as a reserved token, **but has no parser or codegen implementation** in `./ailang.x`. For periodic execution, use a `WhileLoop` with `SystemCall(35, timespec_ptr, 0)` (`SYS_nanosleep`) or `Thread_Sleep(ms)` from `LibraryImport.ThreadTrampoline`.
 
 ## Examples and Patterns
 
 ### Pattern 1: State Machine
 
-```ailang
-state = "INIT"
-running = True
+`Branch` compares 64-bit integer values, so represent states as integer constants in a `FixedPool`:
 
-WhileLoop running {
-    Branch state {
-        Case "INIT": {
-            Initialize()
-            state = "READY"
-        }
-        Case "READY": {
-            input = GetInput()
-            IfCondition NotEqual(input, 0) ThenBlock: {
-                state = "PROCESSING"
+```ailang
+FixedPool.States {
+    "INIT":       Initialize=0
+    "READY":      Initialize=1
+    "PROCESSING": Initialize=2
+    "COMPLETE":   Initialize=3
+    "ERROR":      Initialize=4
+}
+
+SubRoutine.RunStateMachine {
+    state = States.INIT
+    running = True
+
+    WhileLoop running {
+        Branch state {
+            Case 0: {
+                Initialize()
+                state = States.READY
             }
-        }
-        Case "PROCESSING": {
-            result = Process()
-            IfCondition Success(result) ThenBlock: {
-                state = "COMPLETE"
-            } ElseBlock: {
-                state = "ERROR"
+            Case 1: {
+                input = GetInput()
+                IfCondition NotEqual(input, 0) ThenBlock: {
+                    state = States.PROCESSING
+                }
             }
-        }
-        Case "COMPLETE": {
-            PrintMessage("Success!")
-            running = False
-        }
-        Case "ERROR": {
-            PrintMessage("Failed!")
-            running = False
-        }
-        Default: {
-            PrintMessage("Unknown state")
-            running = False
+            Case 2: {
+                result = Process()
+                IfCondition Success(result) ThenBlock: {
+                    state = States.COMPLETE
+                } ElseBlock: {
+                    state = States.ERROR
+                }
+            }
+            Case 3: {
+                PrintMessage("Success!\n")
+                running = False
+            }
+            Case 4: {
+                PrintMessage("Failed!\n")
+                running = False
+            }
+            Default: {
+                PrintMessage("Unknown state\n")
+                running = False
+            }
         }
     }
 }
@@ -341,7 +345,7 @@ success = False
 WhileLoop And(LessThan(retry_count, max_retries), Not(success)) {
     result = AttemptOperation()
     
-    IfCondition EqualTo(result, "OK") ThenBlock: {
+    IfCondition StringEquals(result, "OK") ThenBlock: {
         success = True
         PrintMessage("Operation succeeded")
     } ElseBlock: {
@@ -387,127 +391,45 @@ IfCondition Not(valid) ThenBlock: {
 }
 ```
 
-## Message Passing
+## Message Passing *(Design Proposal — Not Implemented in `./ailang.x`)*
 
-### SendMessage
+> **Compiler Status:** `SendMessage` and `ReceiveMessage` exist only as reserved tokens in `Library.CLexerKeywords.ailang` (and `=>` is not a lexer token). Neither construct is parsed or compiled by `./ailang.x`. For real inter-thread or inter-process message passing, use a `FixedPool` ring buffer with `LibraryImport.ThreadTrampoline` (see `AILANG Concurrency and Systems Program.md`) or Unix domain sockets (`LibraryImport.Socket` / `LibraryImport.MessagePort`).
 
-Sends messages to named channels with optional parameters:
+### Proposed `SendMessage` / `ReceiveMessage` Syntax (Reference Only)
+
 ```ailang
-// Basic message (signal)
-SendMessage.ChannelName
+// Proposed signal / channel send syntax (not compiled by ./ailang.x)
+// SendMessage.ChannelName
+// SendMessage.DataChannel(data=>value, priority=>1)
 
-// Message with parameters using arrow syntax
-SendMessage.DataChannel(data=>value, priority=>1)
-
-// Multiple parameters
-SendMessage.StatusUpdate(
-    status=>"active",
-    timestamp=>current_time,
-    sender=>actor_id
-)
-Syntax: SendMessage.Target(param1=>value1, param2=>value2, ...)
-
-Target: The channel/queue name to send to
-Parameters: Optional key-value pairs using => arrow operator
-The arrow operator shows data flow direction clearly
-
-ReceiveMessage
-Receives and processes messages from named channels:
-ailang// Basic receive with processing body
-ReceiveMessage.DataChannel {
-    // Process the received message
-    PrintMessage("Message received")
-    ProcessData()
-}
-
-// Future: Filtered receive (not yet implemented)
-// ReceiveMessage.DataChannel(priority=>1) {
-//     // Only process high-priority messages
+// Proposed receive block syntax
+// ReceiveMessage.DataChannel {
+//     PrintMessage("Message received\n")
 // }
-Syntax: ReceiveMessage.MessageType { body }
-
-MessageType: The channel to receive from
-Body: Statements executed when a message is available
-If no message is queued, the body is skipped
-
-Message Passing Example
-ailang// Producer-Consumer pattern
-SubRoutine.Producer {
-    data = GenerateData()
-    SendMessage.WorkQueue(
-        task=>data,
-        priority=>1,
-        timestamp=>GetTime()
-    )
-    PrintMessage("Work item sent")
-}
-
-SubRoutine.Consumer {
-    ReceiveMessage.WorkQueue {
-        // This executes only if a message exists
-        PrintMessage("Processing work item")
-        result = ProcessTask()
-        SendMessage.ResultQueue(result=>result)
-    }
-}
-
-// Run producer and consumer
-RunTask(Producer)
-RunTask(Consumer)
-Implementation Notes
-The current implementation uses simplified queue semantics:
-
-Messages are stored in channel-specific variables
-SendMessage overwrites previous unread messages (single-item queue)
-ReceiveMessage checks for non-zero values and clears after processing
-Body execution is conditional on message availability
-
-Future enhancements planned:
-
-Multi-message queues
-Blocking/non-blocking receive modes
-Message filtering and pattern matching
-Inter-process communication
-Network-based messaging
-Priority queues and timeouts
-
-
-This documentation reflects:
-1. The new `=>` arrow syntax for parameters
-2. Clear examples of both Send and Receive
-3. How the constructs currently work
-4. Future enhancement possibilities
-5. Implementation details for users to understand the behavior
-
+```
 
 ## Implementation Status
 
-### ✅ FULLY WORKING
-- `IfCondition` with `ThenBlock:`/`ElseBlock:` 
+### ✅ FULLY WORKING (in `./ailang.x`)
+- `IfCondition` with `ThenBlock:` / `ElseBlock:`
 - `WhileLoop` with all condition types
-- `Fork` with `TrueBlock:`/`FalseBlock:`
-- `Branch` with `Case:`/`Default:`
-- Boolean literals (`True`/`False`)
-- Numeric conditions (0=false, non-zero=true)
-- Function call conditions
-- Nested control structures
-- `TryBlock`/`CatchError`/`FinallyBlock`
+- `BreakLoop` (alias `ExitLoop`) and `ContinueLoop`
+- `Fork` with `TrueBlock:` / `FalseBlock:`
+- `Branch` with `Case <val>:` / `Default:` (including jump-table optimization for dense integer literals `0..63`)
+- `ForEvery item in arr` (for built-in `ArrayCreate` arrays)
+- Boolean literals (`True` / `False`) and `Null`
+- Numeric conditions (`0` = false, non-zero = true)
+- Function call conditions and nested control structures
 
-### ⚠️ KNOWN ISSUES
-- Complex `And()` conditions may require parentheses
-- Very deep nesting (>10 levels) may hit stack limits
+### ⚠️ PARTIAL / CAVEATS
+- `TryBlock:` / `CatchError:` / `FinallyBlock:` — parsed, but `CompileStmt_Try` unconditionally skips `CatchError:` (no runtime exception mechanism; use explicit error return values)
+- `UntilCondition` — lowered in `-hdl` backend only; not handled in x86-64 `Compile_Node`
+- Very deep recursion/nesting may hit stack frame limits
 
-### ❌ NOT YET IMPLEMENTED
-- `BreakLoop` (use flag workaround)
-- `ContinueLoop` (use if-else workaround)
-- `ForLoop` with index (use WhileLoop)
-- `DoWhile` (use WhileLoop with initial execution)
-
-### 🚀 PLANNED FEATURES
-- Native `BreakLoop`/`ContinueLoop` support
-- `ForLoop i from start to end` syntax
-- Pattern matching improvements
-- Parallel loop constructs
+### ❌ RESERVED TOKENS ONLY (Not Parsed / Not Compiled on x86-64)
+- `EveryInterval`
+- `SendMessage` / `ReceiveMessage`
+- `ForLoop i from start to end` / `DoWhile` (use `WhileLoop`)
 
 ## Performance Considerations
 
@@ -534,12 +456,11 @@ This documentation reflects:
 
 3. **Early Exit Patterns**
    ```ailang
-   // Use flag for early termination
-   found = False
+   // Use BreakLoop (or a flag for multi-loop exit)
    i = 0
-   WhileLoop And(LessThan(i, count), Not(found)) {
-       IfCondition EqualTo(array[i], target) ThenBlock: {
-           found = True
+   WhileLoop LessThan(i, count) {
+       IfCondition EqualTo(ArrayGet(array, i), target) ThenBlock: {
+           BreakLoop
        }
        i = Add(i, 1)
    }
@@ -584,7 +505,7 @@ Flow control compiles to efficient x86-64:
 
 ### Comprehensive Test Suite
 
-AILANG includes a complete flow control test harness (`flow_control_test_harness.ailang`) that validates all syntax patterns. The test suite covers:
+AILANG includes a flow control regression test harness (`dev/compiler-regression/flow_control_test_harness.ailang`) that validates all syntax patterns. The test suite covers:
 
 **Section 1: Basic If-Then-Else**
 - Boolean literal conditions (`True`/`False`)  
@@ -631,8 +552,8 @@ All flow control patterns compile and execute correctly with the updated syntax.
 
 To validate flow control after any changes:
 ```bash
-./ailang_compiler flow_control_test_harness.ailang
-./flow_control_test_harness_exec
+./ailang.x dev/compiler-regression/flow_control_test_harness.ailang
+./a.out
 ```
 
 ---

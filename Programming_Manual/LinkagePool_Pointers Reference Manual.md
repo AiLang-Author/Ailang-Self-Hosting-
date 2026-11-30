@@ -194,14 +194,17 @@ IfCondition GreaterThan(customer@balance, 0) ThenBlock: {
 }
 ```
 
-### Chained Access (with PointerTo)
+### Multi-Hop Access (with `PointerTo`)
 
-When fields are declared with `PointerTo=`, the compiler tracks types through the chain:
+The `@` operator requires a variable identifier on its left-hand side (`a@b@c` is a parse error: `"Left side of '@' must be a variable name"`). When a field is declared with `PointerTo=`, assign the intermediate pointer to a local variable — the compiler automatically propagates the target `LinkagePool` type to that local variable:
 
 ```ailang
-employee@department@name = "Engineering"
-manager = employee@department@head
-zip = customer@billing@zip
+dept = employee@department      // Compiler propagates type of dept!
+dept@name = "Engineering"
+manager = dept@head
+
+billing = customer@billing
+zip = billing@zip
 ```
 
 ### Null Safety
@@ -391,18 +394,17 @@ Person (40 bytes)
 └─────────────────┘
 ```
 
-### Chained @ Access
+### Accessing Embedded `Type=` Fields vs `PointerTo=` Fields
+
+> **Current Parser Note (`./ailang.x`):** Because the `@` operator only accepts a single variable identifier on its left side (`var@field`), chained `person@home@city` does **not** currently parse (`"Left side of '@' must be a variable name"`). For multi-struct compositions where you need `@` field access on child records, prefer `PointerTo=LinkagePool.Address` and assign the child pointer to a local variable (`home = person@home`, then `home@city = "Chicago"`), or compute the embedded byte offset with `PoolFieldOffset`.
 
 ```ailang
-person = AllocateLinkage(LinkagePool.Person)
-person@home@city = "Chicago"
-person@home@zip = 60601
-person@work@city = "Evanston"
-
-PrintString(person@home@city)   // "Chicago"
+// Using PointerTo=LinkagePool.Address with two-step access:
+home = person@home
+home@city = "Chicago"
+home@zip = 60601
+PrintString(home@city)   // "Chicago"
 ```
-
-**Single allocation:** One `AllocateLinkage` allocates the entire structure including nested pools.
 
 ### PointerTo vs Type Comparison
 
@@ -551,16 +553,17 @@ result = ProcessNode(node)
 PrintNumber(node@value)    // 43 (function modified it)
 ```
 
-### Address Type for Generic Pointers
+### `Address` Type vs `LinkagePool.TypeName` Parameters
 
-When a function accepts any LinkagePool type, use `Address`:
+If a function uses the `@` operator on a parameter (`list@head`), the parameter **must** be declared with its specific `LinkagePool.TypeName` (`Input: list: LinkagePool.List`), **not** `Address` (using `@` on an `Address`-typed parameter fails with `[ERROR] Variable 'list' is not a LinkagePool pointer`). Use `Input: ptr: Address` only for opaque pointer pass-through or raw `RDMEM_64`/`WRMEM_64` access:
 
 ```ailang
+// Use LinkagePool.List when accessing @head / @tail:
 Function.List_Append {
-    Input: list: Address      // Could be any pool with head/tail
+    Input: list: LinkagePool.List
     Input: value: Integer
     Body: {
-        // ...
+        // list@head and list@tail work here
     }
 }
 ```
@@ -741,7 +744,7 @@ LinkagePool.List {
 }
 
 Function.List_Append {
-    Input: list: Address
+    Input: list: LinkagePool.List
     Input: value: Integer
     Body: {
         node = AllocateLinkage(LinkagePool.Node)
@@ -763,7 +766,7 @@ Function.List_Append {
 }
 
 Function.List_Print {
-    Input: list: Address
+    Input: list: LinkagePool.List
     Body: {
         PrintMessage("[")
         current = list@head       // Compiler knows: current is Node
@@ -794,9 +797,9 @@ LinkagePool.TreeNode {
 }
 
 Function.Tree_Insert {
-    Input: root: Address
+    Input: root: LinkagePool.TreeNode
     Input: value: Integer
-    Output: Address
+    Output: LinkagePool.TreeNode
     Body: {
         IfCondition EqualTo(root, 0) ThenBlock: {
             node = AllocateLinkage(LinkagePool.TreeNode)
@@ -817,7 +820,7 @@ Function.Tree_Insert {
 }
 
 Function.Tree_InOrder {
-    Input: node: Address
+    Input: node: LinkagePool.TreeNode
     Body: {
         IfCondition EqualTo(node, 0) ThenBlock: {
             ReturnValue(0)
@@ -845,29 +848,30 @@ LinkagePool.CalcRequest {
 
 Function.Calculate {
     Input: req: LinkagePool.CalcRequest
+    Output: Integer
     Body: {
         a = req@a
         b = req@b
         op = req@op
+        err = 0
         
         IfCondition EqualTo(op, 1) ThenBlock: {
             req@result = Add(a, b)
-            req@error = 0
         }
         IfCondition EqualTo(op, 2) ThenBlock: {
             req@result = Subtract(a, b)
-            req@error = 0
         }
         IfCondition EqualTo(op, 3) ThenBlock: {
             IfCondition EqualTo(b, 0) ThenBlock: {
-                req@error = 1    // Division by zero
+                err = 1    // Division by zero
             } ElseBlock: {
                 req@result = Divide(a, b)
-                req@error = 0
             }
         }
         
-        ReturnValue(req@error)
+        // Write Output field (do not read req@error back inside Calculate, as it is Direction=Output!)
+        req@error = err
+        ReturnValue(err)
     }
 }
 
@@ -890,9 +894,11 @@ SubRoutine.Main {
 }
 ```
 
-### Example 4: Nested Pools (Embedded)
+### Example 4: Referenced Sub-Pools (`PointerTo=`)
 
 ```ailang
+LibraryImport.Arena
+
 LinkagePool.Name {
     "first": Initialize=""
     "last": Initialize=""
@@ -906,8 +912,8 @@ LinkagePool.Address {
 
 LinkagePool.Employee {
     "id": Initialize=0
-    "name": Type=LinkagePool.Name        // Embedded
-    "home": Type=LinkagePool.Address     // Embedded
+    "name": Initialize=0, PointerTo=LinkagePool.Name
+    "home": Initialize=0, PointerTo=LinkagePool.Address
     "salary": Initialize=0
 }
 
@@ -915,24 +921,36 @@ SubRoutine.Main {
     Arena_Init()
     
     emp = AllocateLinkage(LinkagePool.Employee)
+    nm  = AllocateLinkage(LinkagePool.Name)
+    hm  = AllocateLinkage(LinkagePool.Address)
+
     emp@id = 1001
-    emp@name@first = "John"
-    emp@name@last = "Smith"
-    emp@home@city = "Chicago"
-    emp@home@zip = 60601
+    emp@name = nm
+    emp@home = hm
+    nm@first = "John"
+    nm@last = "Smith"
+    hm@city = "Chicago"
+    hm@zip = 60601
     emp@salary = 75000
     
+    // Two-step read with type propagation:
+    emp_name = emp@name
+    emp_home = emp@home
     PrintMessage("Employee: ")
-    PrintString(emp@name@first)
+    PrintString(emp_name@first)
     PrintMessage(" ")
-    PrintString(emp@name@last)
+    PrintString(emp_name@last)
     PrintMessage(" from ")
-    PrintString(emp@home@city)
+    PrintString(emp_home@city)
     PrintMessage("\n")
     
+    FreeLinkage(hm, LinkagePool.Address)
+    FreeLinkage(nm, LinkagePool.Name)
     FreeLinkage(emp, LinkagePool.Employee)
     Exit(0)
 }
+
+RunTask(Main)
 ```
 
 ---
@@ -994,7 +1012,8 @@ ptr.nested.field
 **v3.0 (new):**
 ```ailang
 ptr@field_name
-ptr@nested@field
+nested = ptr@nested
+nested@field
 ```
 
 ### New Feature: PointerTo
@@ -1053,8 +1072,9 @@ FreeLinkage(ptr, LinkagePool.Type)
 ```ailang
 value = ptr@field              // Read
 ptr@field = value              // Write
-value = ptr@nested@field       // Chained read (PointerTo or Type)
-ptr@nested@field = value       // Chained write
+nested = ptr@nested            // Step 1 of multi-hop (PointerTo propagates type)
+value = nested@field           // Step 2 read
+nested@field = value           // Step 2 write
 ```
 
 ### Introspection

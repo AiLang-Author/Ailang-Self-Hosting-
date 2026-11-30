@@ -23,12 +23,12 @@ This guide covers how to build applications for AILang OS — from standalone pr
 
 ## 1. Language Basics
 
-AILang compiles directly to x86-64 ELF binaries. There is no runtime, no garbage collector, and no libc. All OS interaction happens through raw Linux syscalls.
+AILang compiles directly to x86-64 ELF binaries. There is no runtime, no garbage collector, and no libc. All OS interaction happens through raw Linux syscalls (with experimental Haiku OS support via `--haiku`).
 
 ### Functions
 
 ```ailang
-Function.Add {
+Function.AddTwo {
     Input: a: Integer
     Input: b: Integer
     Output: Integer
@@ -77,6 +77,7 @@ WhileLoop LessThan(i, 10) {
 | `NotEqual(a, b)` | a != b |
 | `LessThan(a, b)` | a < b |
 | `GreaterThan(a, b)` | a > b |
+| `LessEqual(a, b)` | a <= b |
 | `GreaterEqual(a, b)` | a >= b |
 
 ### Arithmetic and Bitwise
@@ -90,8 +91,10 @@ WhileLoop LessThan(i, 10) {
 | `Modulo(a, b)` | a % b |
 | `BitwiseAnd(a, b)` | a & b |
 | `BitwiseOr(a, b)` | a \| b |
+| `BitwiseXor(a, b)` | a XOR b |
+| `BitwiseNot(a)` | ~a |
 | `LeftShift(a, n)` | a << n |
-| `RightShift(a, n)` | a >> n |
+| `RightShift(a, n)` | a >> n (logical shift) |
 
 ### Imports
 
@@ -120,7 +123,7 @@ FixedPool.AppState {
 
 Access fields with dot notation: `AppState.running = 0`
 
-Use `CanChange=True` for fields that will be modified at runtime. Fields without this flag are compile-time constants.
+Use `CanChange=True` to document fields that will be modified at runtime (and omit it or set `CanChange=False` for intended constants; note the x86-64 backend currently allocates all `FixedPool` slots in the mutable `R15` pool table without compile-time write enforcement).
 
 ---
 
@@ -838,7 +841,7 @@ SVG content can be rendered to surfaces which are then composited into windows b
 
 ### TinyVG (VIF)
 
-The `Library.VIF.ailang` module handles the binary TinyVG vector format, which is more compact than SVG. TinyVG images can be used for icons and UI elements through the `<image>` widget.
+The `Librarys/Display/Render/Library.VIF.ailang` module (`LibraryImport.Display.Render.VIF`) handles the binary TinyVG vector format, which is more compact than SVG. TinyVG images can be used for icons and UI elements through the `<image>` widget.
 
 Both formats integrate with the display server's compositing pipeline and are rasterized at the target resolution.
 
@@ -854,7 +857,7 @@ Both formats integrate with the display server's compositing pipeline and are ra
 | Socket | `LibraryImport.Socket` | Unix/TCP sockets, `SendMsg`/`RecvMsg` with length prefix |
 | StringUtils | `LibraryImport.StringUtils` | String operations |
 | JSON | `LibraryImport.JSON` | JSON parse/build (`NewObject`, `SetString`, `SetNumber`, `SerializeObject`) |
-| Arrays | `LibraryImport.Arrays` | Dynamic arrays (`Array.New`, `Array.Push`, `Array.Get`, `Array.Size`) |
+| Arrays | `LibraryImport.Arrays` | Dynamic arrays (`Array.Create`, `Array.Push`, `Array.Get`, `Array.Size`) |
 | Hash | `LibraryImport.Hash` | Hash maps (`Hash.New`, `Hash.Set`, `Hash.Get`) |
 | PostgreSQL_Complete | `LibraryImport.PostgreSQL_Complete` | Full PG wire protocol driver |
 | HTTP | `LibraryImport.HTTP` | HTTP client |
@@ -876,7 +879,7 @@ Both formats integrate with the display server's compositing pipeline and are ra
 | Display.UI.Auckland | Layout solver (hbox/vbox flex) |
 | Display.UI.AucklandBind | HTML-to-layout binding |
 | Display.Content.HTMLParse | HTML/XML parser |
-| Display.Content.SVG | SVG rasterizer |
+| SVG (`LibraryImport.SVG`) | SVG rasterizer (`Librarys/Library.SVG.ailang`) |
 | Display.Window.WinManager | Window lifecycle |
 | Display.IPC.IPCBroker | IPC message routing |
 | Display.Input.DInputEvdev | evdev input discovery |
@@ -888,11 +891,11 @@ Both formats integrate with the display server's compositing pipeline and are ra
 ### Compile
 
 ```bash
-# Compile an application
-./ailang.x Applications/myapp_ipc.ailang -o myapp.x
+# Compile an application (2nd positional argument sets output path; no -o flag)
+./ailang.x Applications/myapp_ipc.ailang myapp.x
 
 # Compile an OS module
-./ailang.x OS/Init.ailang -o ailang_init.x
+./ailang.x OS/Init.ailang ailang_init.x
 ```
 
 The compiler resolves imports automatically, handles namespace conflicts, and produces a standalone ELF binary.
@@ -1048,7 +1051,7 @@ RunTask(Main)
 
 **Build and deploy:**
 ```bash
-./ailang.x Applications/counter_ipc.ailang -o counter.x
+./ailang.x Applications/counter_ipc.ailang counter.x
 cp counter.x /system/bin/
 cp config/counter.html /config/
 ```

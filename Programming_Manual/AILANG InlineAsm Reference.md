@@ -1,13 +1,13 @@
 # AILang InlineAsm Reference
 
 InlineAsm embeds raw x86-64 machine instructions directly into compiled output.
-Two forms: **hex bytes** (legacy) and **mnemonic** (new, requires `ailang-IASM.x`).
+Two forms are supported natively by `./ailang.x`: **mnemonic** (`X86Enc_Assemble`) and **raw hex bytes**.
 
 ---
 
 ## Syntax
 
-```
+```ailang
 // Statement form — emits bytes, no return value captured
 InlineAsm["NOP"]
 InlineAsm["90"]
@@ -18,14 +18,14 @@ result = InlineAsm["48 ff c0"]
 ```
 
 The first non-whitespace character determines the path:
-- **Letter (A-Z / a-z)** → mnemonic path (`X86Enc_Assemble`)
-- **Anything else** → raw hex path
+- **Letter (`A-Z` / `a-z`)** → mnemonic path (`X86Enc_Assemble`, 1 instruction per `InlineAsm[...]`)
+- **Digit (`0-9`)** → raw hex byte path *(note: if raw hex starts with `A-F`, e.g. `"C3"`, the letter check routes it to the mnemonic encoder; use the mnemonic `InlineAsm["RET"]` or prefix a `90` NOP)*
 
 ---
 
 ## Mnemonic Syntax
 
-```
+```ailang
 InlineAsm["MNEMONIC [op1 [, op2 [, op3]]]"]
 ```
 

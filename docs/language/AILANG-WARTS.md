@@ -27,7 +27,7 @@ This file is about **stdlib / primitive gaps**, not “make Ailang into JS.”
 **Payoff:** JS engine, DOM attr tables, compiler symbol tables, HTTP headers.
 
 ### 2. Growable byte buffers / string builders
-**Smell:** Fixed `str_slab`, `STR_CAP`, manual `SetByte` loops to spell `"use strict"` and `"__proto__"`. Eval/func_pool backups hard-code sizes (`4096 * 40`).
+**Smell:** Fixed `str_slab`, `STR_CAP`, manual `WRMEM_8` (formerly `SetByte`) loops to spell `"use strict"` and `"__proto__"`. Eval/func_pool backups hard-code sizes (`4096 * 40`).
 
 **Want:** `ByteBuf` / `StringBuilder` with grow, append, freeze-to-c-string.
 
@@ -36,7 +36,7 @@ This file is about **stdlib / primitive gaps**, not “make Ailang into JS.”
 ### 3. Option / Result instead of `0` / `-1` / `XERROR` soup
 **Smell:** `Array.Get` returns 0 for OOB (not a sentinel object); `PropTable_Lookup` returns `-1`; many call sites forget to check and crash or hang. JS dstr hangs were rooted in null JSValue pointers from ArrGet.
 
-**Want:** Lightweight `Optional[T]` or explicit `Result[T, E]` in the standard library, or at least **one** documented null/error convention for Collections.
+**Want:** Adopt `LibraryImport.Option` / `LibraryImport.Result` (`Librarys/Library.Option.ailang`, `Librarys/Library.Result.ailang`) or a single documented null/error convention across Collections.
 
 **Payoff:** Fewer silent hangs; better LLM codegen (model can pattern-match `if IsNone`).
 
@@ -62,7 +62,7 @@ This file is about **stdlib / primitive gaps**, not “make Ailang into JS.”
 **Payoff:** Fewer “unknown function” rebuild loops for humans and models.
 
 ### 7. First-class slices / views over arrays
-**Smell:** Manual `Add(ptr, Multiply(i, 8))` + `Dereference` for every arg buffer and property table walk.
+**Smell:** Manual `RDMEM_64(ptr, Multiply(i, 8))` (formerly `Add(ptr, Multiply(i, 8))` + `Dereference`) for every arg buffer and property table walk.
 
 **Want:** `Slice[T]` or typed pointer arithmetic helpers with bounds checks in debug builds.
 
@@ -86,7 +86,7 @@ These are *engine* design choices, not necessarily Ailang gaps:
 
 | Smell | Note |
 |-------|------|
-| ARRAY vs OBJECT dual representation | Named props on ArrSide; indices on XArray. Proto walk must be duplicated (GET_ELEM / ObjGet). A single “object with elements” model would shrink code. |
+| ARRAY vs OBJECT dual representation | Named props on ArrSide; indices on `Array` (formerly `XArray`). Proto walk must be duplicated (GET_ELEM / ObjGet). A single “object with elements” model would shrink code. |
 | `typeof Symbol === "object"` | Spec is `"symbol"`; engine reports object. Polyfills and `typeof name === "string"` branches suffer. |
 | Global `is_strict` | Needs per-function bit + CALL save/restore (Mole 16 residual). |
 | verifyProperty in test polyfill | Incomplete vs real propertyHelper; Symbol-aware gOPD is load-bearing. |
@@ -114,4 +114,4 @@ When something burns you twice:
 **Payoff:** who benefits  
 ```
 
-Link from `JS-DEPENDENCY-PLAN.md` agent rules item 6.
+Link from `docs/browser/JS-DEPENDENCY-PLAN.md` agent rules item 6.

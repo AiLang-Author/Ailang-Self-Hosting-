@@ -28,7 +28,7 @@ AILang supports **mathematical infix symbols** alongside its canonical named ope
 - `(a & b)` — Bitwise AND (`BitwiseAnd(a, b)`)
 - `(a | b)` — Bitwise OR (`BitwiseOr(a, b)`)
 - `(a << n)` — Left shift (`LeftShift(a, n)`)
-- `(a >> n)` — Arithmetic right shift (`RightShift(a, n)`, preserves sign bit)
+- `(a >> n)` — Logical right shift (`RightShift(a, n)`, zero-fills high bits)
 - `~a` — Bitwise NOT (`BitwiseNot(a)`)
 - `BitwiseXor(a, b)` — Bitwise XOR (function form only — avoids `^` collision with `Power`)
 

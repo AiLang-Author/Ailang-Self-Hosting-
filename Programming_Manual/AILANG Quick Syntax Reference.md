@@ -71,7 +71,7 @@ BitwiseOr(a, b)           // (a | b)
 BitwiseXor(a, b)          // Function form only (no infix symbol)
 BitwiseNot(a)             // (~a)
 LeftShift(a, n)           // (a << n)
-RightShift(a, n)          // (a >> n) — arithmetic shift (SAR)
+RightShift(a, n)          // (a >> n) — logical right shift (SHR, zero-fill)
 ```
 
 ## Control Flow

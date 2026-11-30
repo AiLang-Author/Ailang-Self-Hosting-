@@ -1,7 +1,9 @@
-# AILANG Process Management Syscalls - API Reference
+# AILANG Process Management Syscalls - API Reference *(Archived Bootstrap Spec)*
+
+> **Archival Note (`./ailang.x`):** This document was the design specification for the retired Python compiler's `process_ops.py` module and uses early prototype syntax (`If ... Then ... ElseIf ... End`, `While ... Do ... End`, `MemoryAllocate`, `[argv + 0]`). In the current self-hosting compiler (`./ailang.x`), only `SystemCall`, `ProcessExit` (syscall 231 `exit_group`), `Exit` (syscall 60), and `HaltProgram` are built-in compiler primitives; all other process and pipe operations are invoked via `SystemCall(...)`. See **`Programming_Manual/Process and Syscall Manual.md`** for the current self-hosted AILang reference.
 
 **Version:** 1.0  
-**Date:** Current  
+**Date:** Historical (`process_ops.py`)  
 **Module:** `process_ops.py`
 
 ## Overview

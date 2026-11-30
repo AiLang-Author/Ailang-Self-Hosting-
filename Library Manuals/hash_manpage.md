@@ -33,14 +33,15 @@ LibraryImport.Hash
 
 | Property | Detail |
 |----------|--------|
+| Header size | 72 bytes (includes insertion-order `order_arr` and key slab pointers) |
 | Slot size | 32 bytes (`[hash:8, key_ptr:8, value:8, pad:8]`) |
 | Hash | CRC32 (hardware), guaranteed non-zero |
 | Collision resolution | Linear probing with tombstone reuse |
 | Resize threshold | 70% (`size > cap*0.7`) |
 | Capacity | Always power of two, min 8 |
-| Key storage | Owned copy (malloc + byte copy on Set) |
+| Key storage | Owned copy in 4096-byte key-slab chunks (`Hash.KeyBytes`), recycled on `Delete` (`Hash.KeyRecycle`) |
 | Value type | Integer (64-bit) — use for ints, bools, pointers, or nested Hash* |
-| Bulk return type | `Array` of strings / ints / 2-element Arrays |
+| Bulk return type | `Array` of strings / ints / 2-element Arrays (in insertion order) |
 
 ---
 
@@ -224,36 +225,41 @@ Uses `IsHash` checks for safety.
 LibraryImport.Hash
 LibraryImport.Array
 
-Hash.New → users
+SubRoutine.Main {
+    Arena_Init()
 
-# Basic
-Hash.Set(users, (String.literal "alice"), 1001)
-Hash.Get(users, (String.literal "alice")) → id     # 1001
-Hash.IncrBy(users, (String.literal "visits"), 1) → 1
+    users = Hash.New()
 
-# Bulk
-Array.Create(2) → ks
-Array.Push(ks, (String.literal "bob"))
-Array.Push(ks, (String.literal "carol"))
-Array.Create(2) → vs
-Array.Push(vs, 2002)
-Array.Push(vs, 3003)
-Hash.MSet(users, ks, vs)
-Array.Destroy(ks)
-Array.Destroy(vs)
+    // Basic
+    Hash.Set(users, "alice", 1001)
+    id = Hash.Get(users, "alice")          // 1001
+    v  = Hash.IncrBy(users, "visits", 1)   // 1
 
-# Iteration
-Hash.Keys(users) → key_arr
-# ... use ...
-Array.Destroy(key_arr)
+    // Bulk
+    ks = Array.Create(2)
+    Array.Push(ks, "bob")
+    Array.Push(ks, "carol")
+    vs = Array.Create(2)
+    Array.Push(vs, 2002)
+    Array.Push(vs, 3003)
+    Hash.MSet(users, ks, vs)
+    Array.Destroy(ks)
+    Array.Destroy(vs)
 
-# Nested (document style)
-Hash.CreateNested → config
-Hash.HSet(config, (String.literal "db"), (String.literal "host"), (String.literal "localhost"))
-Hash.HGet(config, (String.literal "db"), (String.literal "host")) → h
-Hash.DestroyNested(config)
+    // Iteration (insertion order preserved)
+    key_arr = Hash.Keys(users)
+    Array.Destroy(key_arr)
 
-Hash.Destroy(users)
+    // Nested (document style)
+    config = Hash.CreateNested()
+    Hash.HSet(config, "db", "host", "localhost")
+    h = Hash.HGet(config, "db", "host")
+    Hash.DestroyNested(config)
+
+    Hash.Destroy(users)
+}
+
+RunTask(Main)
 ```
 
 ---

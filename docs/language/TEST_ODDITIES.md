@@ -62,11 +62,11 @@ committed from the first run's WC drain.
 
 ### Recommended fixes to try
 
-1. Add x86 `sfence` (or `mfence`) syscall after all VramWrite calls, before dispatch
+1. Add x86 `sfence` (or `mfence` / `CompilerFence()`) instruction via `InlineAsm` after all VramWrite calls, before dispatch
 2. Zero the fence VRAM location before each dispatch
 3. Remove or relocate the debug sentinel writes (they race with shader stores)
 4. Add SURFACE_SYNC with TCL1_ACTION_ENA + TC_ACTION_ENA (full flush+inv) before dispatch
 
 ### Terminal Output
 
-See `test oddity` file in repo root for full terminal output of all 7 runs.
+*(Historical note: the original `test oddity` scratch log from the 2026-05-23 session is no longer stored at the repo root.)*

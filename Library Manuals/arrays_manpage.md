@@ -249,7 +249,7 @@ Function.Stack.Create
 ```
 Function.Stack.Push / Pop / Peek / IsEmpty
 ```
-`Peek` returns `XERROR` on empty. All others delegate to Array.
+`Peek` returns `Collections.XERROR` (`-999999`) on empty. All others delegate to `Array`.
 
 ### Queue (FIFO ring buffer)
 
@@ -268,11 +268,13 @@ Function.Queue.Enqueue
 
 ```
 Function.Queue.Dequeue
-    Output: Integer (value or XERROR)
+    Input:  queue: Address
+    Output: Integer (value or Collections.XERROR)
 ```
 
 ```
 Function.Queue.Destroy
+    Input:  queue: Address
 ```
 
 ### IHash — Integer-keyed Chained Hash
@@ -292,23 +294,24 @@ Function.IHash.Insert
 ```
 Function.IHash.Lookup
     Input:  hash_table, key: Integer
-    Output: value or XERROR
+    Output: value or Collections.XERROR
 ```
 
 ```
 Function.IHash.Destroy
+    Input:  hash_table: Address
 ```
 
 ### SHash — String-keyed Chained Hash (and Addr variants)
 
 ```
-Function.SHash.Create / Insert / Lookup / Exists / Delete / Keys / Destroy
+Function.SHash.Create / Insert / Lookup / Exists / Delete / Keys / DestroyKeys / Destroy
     Keys: string → integer
 ```
 
-Addr variants (`InsertAddr`, `LookupAddr`, `ExistsAddr`, `DeleteAddr`) store/return `Address` values (for pointers, nested structures, etc.). Delete returns the old value.
+`SHash.Insert` returns `1` on new key, `0` on update. `SHash.Lookup` and `SHash.Delete` return `Collections.XNULL` (`-1`) on miss. Addr variants (`InsertAddr`, `LookupAddr`, `ExistsAddr`, `DeleteAddr`) store/return `Address` values (`0` on miss).
 
-`SHash.Keys` returns an Array of (copied) string pointers — caller must free the strings if taking ownership.
+`SHash.Keys(table)` returns an `Array` of copied string pointers; free that key array and its copied strings with `SHash.DestroyKeys(keys)`.
 
 ### Linked List
 
@@ -319,24 +322,28 @@ Function.List.Create
 
 ```
 Function.List.Append / Prepend
-    Input:  list, value: Integer
+    Input:  list: Address, value: Integer
 ```
 
 ```
 Function.List.PopFront / PopBack
+    Input:  list: Address
     Output: value (0 on empty)
 ```
 
 ```
 Function.List.Size / Destroy / DestroyDeep
+    Input:  list: Address
 ```
 `DestroyDeep` also frees string values stored in nodes.
 
 ### Utilities
 
 ```
-Function.Util.BinarySearch / QuickSort / Partition
-Function.Util.FindMax / FindMin / Reverse
+Function.Util.BinarySearch(arr, target)          // returns index or Collections.XNULL (-1)
+Function.Util.QuickSort(arr, low, high)          // in-place quicksort on [low..high]
+Function.Util.Partition(arr, low, high)
+Function.Util.FindMax(arr) / FindMin(arr) / Reverse(arr)
 ```
 
 ---
@@ -360,35 +367,42 @@ Function.Util.FindMax / FindMin / Reverse
 ```ailang
 LibraryImport.Arrays
 
-# --- Dynamic Array ---
-Array.Create(8) → arr
-Array.Push(arr, 10)
-Array.Push(arr, 20)
-Array.Insert(arr, 1, 15)          # [10,15,20]
-Array.Size(arr) → n               # 3
-Array.BinarySearch(arr, 15) → 1
-Array.Slice(arr, 1, 3) → sub      # [15,20]
-Array.Destroy(sub)
-Array.Destroy(arr)
+SubRoutine.Main {
+    Arena_Init()
 
-# --- Stack ---
-Stack.Create(64) → stk
-Stack.Push(stk, 42)
-Stack.Pop(stk) → v
+    // --- Dynamic Array ---
+    arr = Array.Create(8)
+    Array.Push(arr, 10)
+    Array.Push(arr, 20)
+    Array.Insert(arr, 1, 15)          // [10, 15, 20]
+    n   = Array.Size(arr)             // 3
+    idx = Array.BinarySearch(arr, 15) // 1
+    sub = Array.Slice(arr, 1, 3)      // [15, 20]
+    Array.Destroy(sub)
+    Array.Destroy(arr)
 
-# --- SHash (string → int) ---
-SHash.Create(32) → users
-SHash.Insert(users, (String.literal "alice"), 1001)
-SHash.Lookup(users, (String.literal "alice")) → id   # 1001
-SHash.Exists(users, (String.literal "bob")) → 0
-SHash.Destroy(users)
+    // --- Stack ---
+    stk = Stack.Create(64)
+    Stack.Push(stk, 42)
+    v = Stack.Pop(stk)
+    Array.Destroy(stk)
 
-# --- List ---
-List.Create → lst
-List.Append(lst, 1)
-List.Prepend(lst, 0)
-List.PopFront(lst) → 0
-List.Destroy(lst)
+    // --- SHash (string -> int) ---
+    users = SHash.Create(32)
+    SHash.Insert(users, "alice", 1001)
+    id  = SHash.Lookup(users, "alice")   // 1001
+    has = SHash.Exists(users, "bob")     // 0
+    SHash.Destroy(users)
+
+    // --- List ---
+    lst = List.Create()
+    List.Append(lst, 1)
+    List.Prepend(lst, 0)
+    first = List.PopFront(lst)           // 0
+    List.Destroy(lst)
+}
+
+RunTask(Main)
 ```
 
 ---

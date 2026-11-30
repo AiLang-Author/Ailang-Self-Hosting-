@@ -22,7 +22,8 @@ with shared address space (`CLONE_VM`). Threads share all memory with
 the parent process. Synchronization is provided by a futex-based mutex.
 
 The library is fully self-contained by design — it allocates its own
-4 MB `mmap` heap with a bump allocator and free list. This means it
+4 MB `mmap` heap (`ThrHeap` bump allocator) plus a registry free list for recycling
+96-byte `ThreadInfo` slots on `Thread_Join`. This means it
 can be used in low-level contexts where `Library.Arena` is not yet
 initialized, and avoids any allocator contention between threads.
 
@@ -184,10 +185,11 @@ Returns `0` on success, `-1` if interrupted by a signal.
 Thread_Sleep(200)    // sleep 200ms
 ```
 
-If called from a registered thread, reuses the 16-byte `timespec`
+If called from a registered worker thread, reuses the 16-byte `timespec`
 buffer embedded in the thread's info block (`ThrOfs.TS_BUF`) to
-avoid an allocation. If called from an unregistered thread (e.g.
-main before `Thread_Init`), allocates from the private heap.
+avoid an allocation. If called from the main thread (after `Thread_Init`),
+allocates a 16-byte buffer from `ThrHeap` (`Thread_Init` must be called
+before using `Thread_Sleep`).
 
 ---
 
@@ -300,10 +302,11 @@ Each thread has a 96-byte info block in the private heap:
 
 ### Arena is not thread-safe
 
-`Library.Arena` uses global `FixedPool` state with no locking.
-Do not call `Allocate()` / `Deallocate()` from worker threads.
-Use the private heap (`ThrHeap_Alloc`) or pre-allocate before
-spawning:
+`Library.Arena` uses global `FixedPool` state with no locking (and
+`ThrHeap_Alloc` is also an unlocked bump allocator). Do not call
+`Allocate()` / `Deallocate()` or `ThrHeap_Alloc()` concurrently from
+worker threads without a mutex. Instead, pre-allocate per-thread buffers
+before spawning:
 
 ```ailang
 // WRONG — Arena not thread-safe
@@ -346,12 +349,10 @@ ThrConst.GUARD_SIZE     // 4096   — guard page below each stack
 ThrHeap.size            // 4194304 — 4 MB private heap
 ```
 
-`MAX_THREADS` and `ThrHeap.size` are matched constraints. At 96 bytes
-per threadinfo block plus 64 KB stack per thread, 64 threads consumes
-roughly `64 × (96 + 65536)` ≈ 4.2 MB — which is right at the heap
-ceiling. Raising `MAX_THREADS` without also raising `ThrHeap.size`
-will cause silent heap exhaustion at spawn time. If you genuinely need
-more than 64 threads, increase both together.
+Each thread's 64 KB stack + 4 KB guard page (`Thr_AllocStack`) is allocated
+via its own separate `mmap` call and freed by `munmap` on `Thread_Join`.
+The 4 MB `ThrHeap` bump heap stores the 512-byte slot table, 96-byte
+`ThreadInfo` blocks (recycled on `Thread_Join`), and 8-byte mutexes.
 
 In practice most programs run 4–10 threads. Workloads that need
 hundreds of concurrent execution contexts typically use a thread pool
@@ -441,65 +442,74 @@ access per field.
 
 ```ailang
 FixedPool.Mailbox {
-    "head":  Initialize=0
-    "tail":  Initialize=0
-    "count": Initialize=0
-    "mutex": Initialize=0
-    "slot0": Initialize=0
-    "slot1": Initialize=0
-    "slot2": Initialize=0
-    "slot3": Initialize=0
-    "slot4": Initialize=0
-    "slot5": Initialize=0
-    "slot6": Initialize=0
-    "slot7": Initialize=0
+    "head":  Initialize=0, CanChange=True
+    "tail":  Initialize=0, CanChange=True
+    "count": Initialize=0, CanChange=True
+    "mutex": Initialize=0, CanChange=True
+    "slot0": Initialize=0, CanChange=True
+    "slot1": Initialize=0, CanChange=True
+    "slot2": Initialize=0, CanChange=True
+    "slot3": Initialize=0, CanChange=True
+    "slot4": Initialize=0, CanChange=True
+    "slot5": Initialize=0, CanChange=True
+    "slot6": Initialize=0, CanChange=True
+    "slot7": Initialize=0, CanChange=True
 }
 
 SubRoutine.Mailbox_Init {
     Mailbox.mutex = Mutex_Create()
 }
 
-SubRoutine.Mailbox_Send {
-    // Input: send_value
-    Mutex_Lock(Mailbox.mutex)
-    IfCondition LessThan(Mailbox.count, 8) ThenBlock: {
-        tail_pos = Mailbox.tail
-        Branch tail_pos {
-            Case 0: { Mailbox.slot0 = send_value }
-            Case 1: { Mailbox.slot1 = send_value }
-            Case 2: { Mailbox.slot2 = send_value }
-            Case 3: { Mailbox.slot3 = send_value }
-            Case 4: { Mailbox.slot4 = send_value }
-            Case 5: { Mailbox.slot5 = send_value }
-            Case 6: { Mailbox.slot6 = send_value }
-            Case 7: { Mailbox.slot7 = send_value }
+Function.Mailbox_Send {
+    Input: send_value: Integer
+    Output: Integer
+    Body: {
+        sent = 0
+        Mutex_Lock(Mailbox.mutex)
+        IfCondition LessThan(Mailbox.count, 8) ThenBlock: {
+            tail_pos = Mailbox.tail
+            Branch tail_pos {
+                Case 0: { Mailbox.slot0 = send_value }
+                Case 1: { Mailbox.slot1 = send_value }
+                Case 2: { Mailbox.slot2 = send_value }
+                Case 3: { Mailbox.slot3 = send_value }
+                Case 4: { Mailbox.slot4 = send_value }
+                Case 5: { Mailbox.slot5 = send_value }
+                Case 6: { Mailbox.slot6 = send_value }
+                Case 7: { Mailbox.slot7 = send_value }
+            }
+            Mailbox.tail  = Modulo(Add(tail_pos, 1), 8)
+            Mailbox.count = Add(Mailbox.count, 1)
+            sent = 1
         }
-        Mailbox.tail  = Modulo(Add(tail_pos, 1), 8)
-        Mailbox.count = Add(Mailbox.count, 1)
+        Mutex_Unlock(Mailbox.mutex)
+        ReturnValue(sent)
     }
-    Mutex_Unlock(Mailbox.mutex)
 }
 
-SubRoutine.Mailbox_Receive {
-    // Output: received  (-1 if empty)
-    received = -1
-    Mutex_Lock(Mailbox.mutex)
-    IfCondition GreaterThan(Mailbox.count, 0) ThenBlock: {
-        head_pos = Mailbox.head
-        Branch head_pos {
-            Case 0: { received = Mailbox.slot0 }
-            Case 1: { received = Mailbox.slot1 }
-            Case 2: { received = Mailbox.slot2 }
-            Case 3: { received = Mailbox.slot3 }
-            Case 4: { received = Mailbox.slot4 }
-            Case 5: { received = Mailbox.slot5 }
-            Case 6: { received = Mailbox.slot6 }
-            Case 7: { received = Mailbox.slot7 }
+Function.Mailbox_Receive {
+    Output: Integer
+    Body: {
+        received = -1
+        Mutex_Lock(Mailbox.mutex)
+        IfCondition GreaterThan(Mailbox.count, 0) ThenBlock: {
+            head_pos = Mailbox.head
+            Branch head_pos {
+                Case 0: { received = Mailbox.slot0 }
+                Case 1: { received = Mailbox.slot1 }
+                Case 2: { received = Mailbox.slot2 }
+                Case 3: { received = Mailbox.slot3 }
+                Case 4: { received = Mailbox.slot4 }
+                Case 5: { received = Mailbox.slot5 }
+                Case 6: { received = Mailbox.slot6 }
+                Case 7: { received = Mailbox.slot7 }
+            }
+            Mailbox.head  = Modulo(Add(head_pos, 1), 8)
+            Mailbox.count = Subtract(Mailbox.count, 1)
         }
-        Mailbox.head  = Modulo(Add(head_pos, 1), 8)
-        Mailbox.count = Subtract(Mailbox.count, 1)
+        Mutex_Unlock(Mailbox.mutex)
+        ReturnValue(received)
     }
-    Mutex_Unlock(Mailbox.mutex)
 }
 ```
 
@@ -511,7 +521,7 @@ Function.Worker {
     Output: Integer
     Body: {
         WhileLoop EqualTo(1, 1) {
-            RunTask(Mailbox_Receive)
+            received = Mailbox_Receive()
             IfCondition EqualTo(received, -1) ThenBlock: {
                 // Nothing ready — yield and retry
                 Thread_Yield()
@@ -534,13 +544,17 @@ Function.Worker {
 Send one sentinel value per worker thread to unblock their loops:
 
 ```ailang
-SubRoutine.Mailbox_Shutdown {
-    // Send -2 sentinel once per worker
-    i = 0
-    WhileLoop LessThan(i, num_workers) {
-        send_value = -2
-        RunTask(Mailbox_Send)
-        i = Add(i, 1)
+Function.Mailbox_Shutdown {
+    Input: num_workers: Integer
+    Output: Integer
+    Body: {
+        // Send -2 sentinel once per worker
+        i = 0
+        WhileLoop LessThan(i, num_workers) {
+            Mailbox_Send(-2)
+            i = Add(i, 1)
+        }
+        ReturnValue(0)
     }
 }
 ```
@@ -570,9 +584,9 @@ and `Modulo` divisor to match. The pattern scales linearly — 16 slots,
 
 ## SEE ALSO
 
-`AILang Language Introduction`,
-`Memory Management Reference Manual`,
-`Library.Arena`
+`Intro To Ailang Programming.md`,
+`Memory Management Reference Manual.md`,
+`LibraryImport.Arena` (`Librarys/Library.Arena.ailang`)
 
 ---
 

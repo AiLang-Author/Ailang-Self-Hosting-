@@ -35,7 +35,9 @@ Functions are callable units that accept typed parameters and return a value. Th
 
 ```ailang
 Function.FunctionName {
-    Input: param1: Type, param2: Type
+    Input: param1: Type
+    Input: param2: Type
+    // (or parenthesized on one line: Input: (param1: Type, param2: Type))
     Output: ReturnType
     Body: {
         // Function body
@@ -44,11 +46,14 @@ Function.FunctionName {
 }
 ```
 
+> **Important Parser Rule:** When declaring multiple parameters, either put each parameter on its own `Input:` line or wrap a comma-separated list in parentheses: `Input: (a: Integer, b: Integer)`. Writing `Input: a: Integer, b: Integer` without parentheses only parses the first parameter! Also avoid naming a user function after a built-in operator keyword like `Add` or `Subtract`.
+
 ### Basic Example
 
 ```ailang
-Function.Add {
-    Input: a: Integer, b: Integer
+Function.AddTwo {
+    Input: a: Integer
+    Input: b: Integer
     Output: Integer
     Body: {
         result = Add(a, b)
@@ -56,8 +61,8 @@ Function.Add {
     }
 }
 
-// Call the function
-sum = Add(5, 10)
+// Call the function (inside SubRoutine.Main or another Function)
+sum = AddTwo(5, 10)
 PrintNumber(sum)  // 15
 ```
 
@@ -65,7 +70,9 @@ PrintNumber(sum)  // 15
 
 ```ailang
 Function.CalculateVolume {
-    Input: length: Integer, width: Integer, height: Integer
+    Input: length: Integer
+    Input: width: Integer
+    Input: height: Integer
     Output: Integer
     Body: {
         area = Multiply(length, width)
@@ -93,7 +100,7 @@ pi = GetPi()
 
 ### LinkagePool Parameters
 
-Functions can accept LinkagePool types as parameters:
+Functions can accept `LinkagePool` types as parameters (accessed with `@` notation; requires `LibraryImport.Arena` for `AllocateLinkage`):
 
 ```ailang
 LinkagePool.Person {
@@ -106,13 +113,13 @@ Function.GetPersonAge {
     Input: person: LinkagePool.Person
     Output: Integer
     Body: {
-        ReturnValue(person.age)
+        ReturnValue(person@age)
     }
 }
 
 // Usage
 person = AllocateLinkage(LinkagePool.Person)
-person.age = 30
+person@age = 30
 
 age = GetPersonAge(person)
 ```
@@ -121,13 +128,14 @@ age = GetPersonAge(person)
 
 ```ailang
 Function.CreatePerson {
-    Input: name: String, age: Integer
+    Input: name: Address
+    Input: age: Integer
     Output: LinkagePool.Person
     Body: {
         person = AllocateLinkage(LinkagePool.Person)
-        person.name = name
-        person.age = age
-        person.id = GenerateId()
+        person@name = name
+        person@age = age
+        person@id = GenerateId()
         
         ReturnValue(person)
     }
@@ -140,7 +148,7 @@ Function.CreatePerson {
 
 ### Definition
 
-SubRoutines are callable units that execute a sequence of statements but don't formally pass parameters or return values. They communicate via global variables or FixedPool state.
+SubRoutines are zero-parameter callable units that execute a sequence of statements. In the self-hosting compiler (`./ailang.x`), every `SubRoutine` builds its own stack frame (`RBP`), so bare variables (`x = 1`) are **local to that `SubRoutine`**, not shared globals. Shared state across `SubRoutine`s **must** be stored in a `FixedPool`.
 
 ### Syntax
 
@@ -157,43 +165,50 @@ SubRoutine.PrintGreeting {
     PrintMessage("Hello, World!\n")
 }
 
-// Call the subroutine
+// Call the subroutine (note: bare identifier, NOT a string literal)
 RunTask(PrintGreeting)
 ```
 
-### Working with Global State
+### Working with Shared Global State (`FixedPool`)
 
 ```ailang
-// Global variable for communication
-counter = 0
+// Global pool for communication across SubRoutines
+FixedPool.CounterState {
+    "counter": Initialize=0, CanChange=True
+}
 
 SubRoutine.IncrementCounter {
-    counter = Add(counter, 1)
+    CounterState.counter = Add(CounterState.counter, 1)
 }
 
 SubRoutine.PrintCounter {
     PrintMessage("Counter: ")
-    PrintNumber(counter)
+    PrintNumber(CounterState.counter)
     PrintMessage("\n")
 }
 
-// Usage
-RunTask(IncrementCounter)
-RunTask(IncrementCounter)
-RunTask(PrintCounter)  // Counter: 2
+// Usage (inside SubRoutine.Main)
+SubRoutine.Main {
+    RunTask(IncrementCounter)
+    RunTask(IncrementCounter)
+    RunTask(PrintCounter)  // Counter: 2
+}
+
+RunTask(Main)
 ```
 
-### Using FixedPool for State
+### Passing Values to SubRoutines via `FixedPool`
 
 ```ailang
 FixedPool.Stats {
-    "total": Initialize=0
-    "count": Initialize=0
+    "value": Initialize=0, CanChange=True
+    "total": Initialize=0, CanChange=True
+    "count": Initialize=0, CanChange=True
 }
 
 SubRoutine.AddToStats {
-    // Assumes 'value' is set globally before calling
-    Stats.total = Add(Stats.total, value)
+    // Reads Stats.value set by caller
+    Stats.total = Add(Stats.total, Stats.value)
     Stats.count = Add(Stats.count, 1)
 }
 
@@ -206,12 +221,16 @@ SubRoutine.PrintAverage {
     }
 }
 
-// Usage
-value = 10
-RunTask(AddToStats)
-value = 20
-RunTask(AddToStats)
-RunTask(PrintAverage)  // Average: 15
+// Usage (inside SubRoutine.Main)
+SubRoutine.Main {
+    Stats.value = 10
+    RunTask(AddToStats)
+    Stats.value = 20
+    RunTask(AddToStats)
+    RunTask(PrintAverage)  // Average: 15
+}
+
+RunTask(Main)
 ```
 
 ### Return from SubRoutine
@@ -301,7 +320,7 @@ SubRoutine.InitializeSystem {
 
 Functions use System V AMD64 calling convention for parameters:
 
-**Register allocation:**
+**Register allocation (up to 6 parameters max):**
 ```
 1st parameter: RDI
 2nd parameter: RSI
@@ -309,14 +328,14 @@ Functions use System V AMD64 calling convention for parameters:
 4th parameter: RCX
 5th parameter: R8
 6th parameter: R9
-7th+ parameters: Stack
+(> 6 parameters rejected by semantic check; pass a LinkagePool or Array)
 ```
 
-Example with multiple parameters:
+Example with 6 parameters (using parenthesized `Input:` list or separate `Input:` lines):
 ```ailang
 Function.ProcessRecord {
-    Input: id: Integer, value: Integer, flags: Integer, 
-           timestamp: Integer, source: Integer, dest: Integer
+    Input: (id: Integer, value: Integer, flags: Integer,
+            timestamp: Integer, source: Integer, dest: Integer)
     Output: Integer
     Body: {
         // All 6 parameters passed in registers
@@ -328,21 +347,22 @@ Function.ProcessRecord {
 
 ### SubRoutine Communication
 
-SubRoutines use global variables or FixedPool for data:
+Because each `SubRoutine` has its own local stack frame, `SubRoutine`s communicate exclusively via `FixedPool` fields:
 
 ```ailang
-// Communication variables
-input_value = 0
-output_result = 0
-
-SubRoutine.DoubleValue {
-    output_result = Multiply(input_value, 2)
+FixedPool.DoubleIO {
+    "input_value":   Initialize=0, CanChange=True
+    "output_result": Initialize=0, CanChange=True
 }
 
-// Usage
-input_value = 10
+SubRoutine.DoubleValue {
+    DoubleIO.output_result = Multiply(DoubleIO.input_value, 2)
+}
+
+// Usage (inside SubRoutine.Main)
+DoubleIO.input_value = 10
 RunTask(DoubleValue)
-PrintNumber(output_result)  // 20
+PrintNumber(DoubleIO.output_result)  // 20
 ```
 
 ### Best Practice: Named Communication
@@ -403,7 +423,8 @@ Function.IsEven {
 
 ```ailang
 Function.SafeDivide {
-    Input: a: Integer, b: Integer
+    Input: a: Integer
+    Input: b: Integer
     Output: Integer
     Body: {
         // Early return on error
@@ -420,13 +441,13 @@ Function.SafeDivide {
 
 ### SubRoutine Returns (Optional)
 
-SubRoutines can exit early but don't return values to the caller:
+SubRoutines can exit early with `ReturnValue(0)` (an expression argument is required by the parser):
 
 ```ailang
 SubRoutine.ValidateAndProcess {
-    IfCondition LessThan(input_value, 0) ThenBlock: {
+    IfCondition LessThan(ProcessorState.input_data, 0) ThenBlock: {
         PrintMessage("Invalid input\n")
-        error_flag = 1
+        ProcessorState.error_code = 1
         ReturnValue(0)  // Exit early
     }
     
@@ -466,7 +487,7 @@ RSP →
 
 ### Calling SubRoutines
 
-Use RunTask:
+Use `RunTask` with a bare identifier (inside a `Function` or `SubRoutine`, `RoutineName()` also works; at file scope in the main file, `RunTask(Main)` is required):
 
 ```ailang
 RunTask(RoutineName)
@@ -474,20 +495,8 @@ RunTask(RoutineName)
 
 **Compiled to:**
 ```asm
-; Save callee-saved registers
-PUSH RBX
-PUSH R12
-PUSH R13
-PUSH R14
-
-; Call subroutine
+; Call subroutine (SubRoutine prologue sets up its own RBP stack frame)
 CALL RoutineName
-
-; Restore registers
-POP R14
-POP R13
-POP R12
-POP RBX
 ```
 
 ### Nested Calls
@@ -496,13 +505,14 @@ Functions can call other functions:
 
 ```ailang
 Function.Hypotenuse {
-    Input: a: Integer, b: Integer
+    Input: a: Integer
+    Input: b: Integer
     Output: Integer
     Body: {
         a_sq = Square(a)
         b_sq = Square(b)
         sum = Add(a_sq, b_sq)
-        result = Sqrt(sum)
+        result = ISqrt(sum)
         ReturnValue(result)
     }
 }
@@ -564,7 +574,8 @@ Function.Fibonacci {
 
 ```ailang
 Function.NormalizeScore {
-    Input: score: Integer, max_score: Integer
+    Input: score: Integer
+    Input: max_score: Integer
     Output: Integer
     Body: {
         // Scale to 0-100
@@ -578,17 +589,19 @@ Function.NormalizeScore {
 
 ```ailang
 FixedPool.IOState {
-    "filename": Initialize=0
-    "data": Initialize=0
-    "bytes_read": Initialize=0
+    "filename": Initialize=0, CanChange=True
+    "data": Initialize=0, CanChange=True
+    "bytes_read": Initialize=0, CanChange=True
 }
 
-SubRoutine.ReadFile {
+SubRoutine.LoadFile {
     // IOState.filename must be set before calling
-    file = FileOpen(IOState.filename)
-    IOState.data = FileRead(file)
-    IOState.bytes_read = FileSize(file)
-    FileClose(file)
+    file = FileOpen(IOState.filename, 0, 0)
+    IfCondition GreaterEqual(file, 0) ThenBlock: {
+        IOState.bytes_read = FileGetSize(file)
+        FileClose(file)
+        IOState.data = ReadTextFile(IOState.filename)
+    }
 }
 ```
 
@@ -648,7 +661,7 @@ Each function/subroutine should have one clear purpose:
 ```ailang
 // Good - single purpose
 Function.IsValidEmail {
-    Input: email: String
+    Input: email: Address
     Output: Integer
     Body: {
         has_at = StringContains(email, "@")
@@ -659,23 +672,26 @@ Function.IsValidEmail {
 
 // Bad - multiple purposes
 Function.ValidateAndSendEmail {
-    Input: email: String
+    Input: email: Address
     Output: Integer
     Body: {
         // Validation AND sending in one function
         // Should be split
+        ReturnValue(0)
     }
 }
 ```
 
 ### 4. Parameter Count
 
-Keep parameter counts reasonable:
+Keep parameter counts within the 6-parameter hardware register limit:
 
 ```ailang
 // Good - 3 parameters
 Function.CreateDate {
-    Input: year: Integer, month: Integer, day: Integer
+    Input: year: Integer
+    Input: month: Integer
+    Input: day: Integer
     Output: Integer
     Body: { ... }
 }
@@ -716,18 +732,17 @@ Function.SafeOperation {
     }
 }
 
-// SubRoutine with error flag
+// SubRoutine with error flag (check status return values explicitly; TryBlock/CatchError is a stub)
 FixedPool.ErrorState {
-    "has_error": Initialize=0
-    "error_code": Initialize=0
+    "has_error": Initialize=0, CanChange=True
+    "error_code": Initialize=0, CanChange=True
 }
 
 SubRoutine.RiskyOperation {
-    TryBlock: {
-        PerformOperation()
-    } CatchError: {
+    rc = PerformOperation()
+    IfCondition LessThan(rc, 0) ThenBlock: {
         ErrorState.has_error = 1
-        ErrorState.error_code = ERR_OPERATION_FAILED
+        ErrorState.error_code = rc
     }
 }
 ```
@@ -736,9 +751,23 @@ SubRoutine.RiskyOperation {
 
 ## Advanced Patterns
 
-### Higher-Order Functions (Simulation)
+### Function Pointers (`AddressOf` + `CallIndirect`) & Dispatch Simulation
 
-While AI Lang doesn't have first-class functions, you can simulate patterns:
+AILang supports indirect calls through function pointers via `AddressOf(FuncName)` and `CallIndirect(fn_ptr [, arg1 .. arg6])`, as well as `Branch`-based dispatch:
+
+```ailang
+Function.DoubleIt {
+    Input: x: Integer
+    Output: Integer
+    Body: {
+        ReturnValue(Multiply(x, 2))
+    }
+}
+
+// Indirect function pointer call:
+// fn = AddressOf(DoubleIt)
+// res = CallIndirect(fn, 21)   // -> 42
+```
 
 ```ailang
 FixedPool.Operation {
@@ -794,7 +823,8 @@ SubRoutine.ProcessEvent {
 
 ```ailang
 Function.GCD {
-    Input: a: Integer, b: Integer
+    Input: a: Integer
+    Input: b: Integer
     Output: Integer
     Body: {
         IfCondition EqualTo(b, 0) ThenBlock: {
@@ -812,22 +842,22 @@ Function.GCD {
 
 ```ailang
 FixedPool.BuilderState {
-    "width": Initialize=0
-    "height": Initialize=0
-    "depth": Initialize=0
+    "input_val": Initialize=0, CanChange=True
+    "width":     Initialize=0, CanChange=True
+    "height":    Initialize=0, CanChange=True
+    "depth":     Initialize=0, CanChange=True
 }
 
 SubRoutine.SetWidth {
-    // Assumes width_value is set
-    BuilderState.width = width_value
+    BuilderState.width = BuilderState.input_val
 }
 
 SubRoutine.SetHeight {
-    BuilderState.height = height_value
+    BuilderState.height = BuilderState.input_val
 }
 
 SubRoutine.SetDepth {
-    BuilderState.depth = depth_value
+    BuilderState.depth = BuilderState.input_val
 }
 
 Function.Build {
@@ -844,31 +874,29 @@ Function.Build {
 
 ## Performance Considerations
 
-### Function Call Overhead
+### Function & SubRoutine Call Overhead
 
-Each function call involves:
-1. Save return address (CALL)
-2. Push RBP (prologue)
-3. Set up stack frame
-4. Execute body
-5. Restore stack (epilogue)
-6. Return (RET)
+Both `Function` and `SubRoutine` emit standard x86-64 stack frame prologues and epilogues:
+1. Save return address (`CALL`)
+2. `PUSH RBP; MOV RBP, RSP; SUB RSP, frame_size` (plus any used callee-saved linear-scan registers)
+3. Execute body
+4. Restore registers and stack frame (`MOV RSP, RBP; POP RBP`)
+5. Return (`RET`)
 
-**Cost:** ~10-20 CPU cycles minimum
+### Inlining (`InlineFunction` and Manual Inlining)
 
-### SubRoutine Call Overhead
+For small hot-path functions, declare `InlineFunction.Name { ... }` so the compiler expands the body inline at call sites (or inline trivial arithmetic directly):
 
-SubRoutines are lighter:
-1. Save callee-saved registers
-2. Execute body
-3. Restore registers
-4. Return
-
-**Cost:** ~5-10 CPU cycles minimum
-
-### Inlining Considerations
-
-For hot paths, consider inlining:
+```ailang
+InlineFunction.SimpleAdd {
+    Input: a: Integer
+    Input: b: Integer
+    Output: Integer
+    Body: {
+        ReturnValue(Add(a, b))
+    }
+}
+```
 
 ```ailang
 // Instead of calling a function repeatedly

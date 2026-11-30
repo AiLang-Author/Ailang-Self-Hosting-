@@ -145,7 +145,7 @@ IfCondition And(EqualTo(x, 5), GreaterThan(y, 0)) ThenBlock: {
 | `BitwiseXor(a, b)` | — | Bitwise XOR. **No infix — `^` is Power** |
 | `BitwiseNot(a)` | `(~a)` | Bitwise NOT (complement) |
 | `LeftShift(a, n)` | `(a << n)` | Left shift by n bits (`SHL`) |
-| `RightShift(a, n)` | `(a >> n)` | Arithmetic right shift (`SAR` — preserves sign bit) |
+| `RightShift(a, n)` | `(a >> n)` | Logical right shift (`SHR` — fills high bits with zeros) |
 
 ### XOR has no infix operator
 
@@ -303,7 +303,7 @@ BitwiseOr(a,b)   (a|b)         (+=, -=, *=, /=, /=/ planned;
 BitwiseXor(a,b)  NO INFIX       use x = Add(x, n) today)
 BitwiseNot(a)    (~a)
 LeftShift(a,n)   (a<<n)
-RightShift(a,n)  (a>>n)  [SAR]
+RightShift(a,n)  (a>>n)  [SHR]
 
 MEMORY                          MATH PRIMITIVES
 Allocate(n) [Arena]             Abs(n)

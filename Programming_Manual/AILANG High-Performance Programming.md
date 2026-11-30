@@ -66,7 +66,7 @@ These are compiler primitives, not library loops:
 | `MemCompare(a, b, n)` | `0` when the `n` bytes match. |
 | `MemoryCopy(dst, src, n)` | Move a line only when you must keep it. |
 
-A `WhileLoop` of `RDMEM_8` over a multi-megabyte buffer is the slow version of one of these calls. The interpreter pays for every byte. The primitive pays for a 16-byte vector step.
+A `WhileLoop` of `RDMEM_8` over a multi-megabyte buffer is the slow version of one of these calls. A scalar byte loop pays for every byte. The primitive pays for a 16-byte vector step.
 
 ### Pull a literal out of a pattern
 
@@ -109,7 +109,7 @@ Resuming at `cand + 1` looks right and loops forever when the anchor sits later 
 ### Do not walk bytes in AILANG when a primitive exists
 
 ```ailang
-// Slow. One interpreter step per byte.
+// Slow. One scalar loop iteration per byte.
 i = 0
 WhileLoop LessThan(i, n) {
     IfCondition EqualTo(RDMEM_8(hay, i), 101) ThenBlock: { ReturnValue(i) }
@@ -253,9 +253,9 @@ Do this in the few loops a profile names, not everywhere. The readable form is t
 
 ### Divide by a constant with a multiply
 
-`x / 10` for `0 <= x < 2^32` is `RightShift(Multiply(x, 3435973837), 35)`. Seven digits went from 48 to 36 ns.
+`x / 10` for `0 <= x < 2^32` is `RightShift(Multiply(x, 3435973837), 35)`. Seven digits went from 48 to 36 ns. (Note: the compiler's `COptMath` optimizer now lowers integer `Divide` and `Modulo` by constants automatically, and the older 32-bit `IMUL` truncation bug on literals between `2^31` and `2^32` described below has since been fixed in `CCompileArith`.)
 
-Keep that constant in a variable or a pool field until the compiler fix lands. `Multiply` by a literal strictly between 2^31 and 2^32 used a 32-bit `IMUL` and kept only the low 32 bits of the product: `Multiply(7, 2147483649)` gave 2147483655. Exactly 2^31 and 2^32, negatives, every other operation and the constant held in a variable were all correct. An 11,089-case sweep of constants through every operation and form found this one bug and nothing else.
+Historical note from the benchmark run: in that earlier compiler build, keeping that constant in a variable or a pool field was required because `Multiply` by a literal strictly between 2^31 and 2^32 used a 32-bit `IMUL` and kept only the low 32 bits of the product: `Multiply(7, 2147483649)` gave 2147483655. Exactly 2^31 and 2^32, negatives, every other operation and the constant held in a variable were all correct. An 11,089-case sweep of constants through every operation and form found this one bug and nothing else.
 
 ### Use `_IO` only for memory someone else writes while you run
 

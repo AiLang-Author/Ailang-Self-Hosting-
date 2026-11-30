@@ -17,9 +17,9 @@ LibraryImport.StringUtils
 ## DESCRIPTION
 
 `StringUtils` provides higher-level string operations built from AILang's
-core primitives (`GetByte`, `SetByte`, `Allocate`, `StringLength`,
+core primitives (`RDMEM_8`, `WRMEM_8`, `Allocate`, `StringLength`,
 `StringConcat`). It covers the patterns users reach for most: parsing,
-prefix/suffix testing, search, padding, trimming, and repetition.
+prefix/suffix testing, search, field splitting, padding, trimming, and repetition.
 
 **This library handles combinations — not primitives.**
 Operations like `StringLength` and `StringConcat` are compiler built-ins
@@ -118,9 +118,11 @@ StringEndsWith("hello world", "")        // → 1
 
 ### SEARCH
 
+> **Compiler Built-In Shadowing Note (`./ailang.x`):** In the self-hosting x86-64 compiler, calls to `StringIndexOf(haystack, needle)` and `StringContains(haystack, needle)` are intercepted by the compiler's SSE2 built-in dispatcher (`FPUCompileX86String.ailang`) **before** user/library function lookup, and the compiler built-in searches only the **first byte** of `needle` (like `strchr`). To search for a multi-character substring on x86-64, use the compiler primitive **`MemMem(haystack, StringLength(haystack), needle, StringLength(needle))`** (or `MemMemFold` for case-insensitive search).
+
 ---
 
-#### `StringIndexOf`
+#### `StringIndexOf` *(Shadowed by Single-Byte Compiler Built-In)*
 
 ```
 Function.StringIndexOf
@@ -129,22 +131,20 @@ Function.StringIndexOf
     Output: Integer          // byte offset, or -1 if not found
 ```
 
-Returns the zero-based byte offset of the first occurrence of `needle`
-in `haystack`, or `-1` if absent.
-
-An empty `needle` always returns `0` (matches at the start).
-Returns `-1` if `needle` is longer than `haystack`.
+Defined in `Library.StringUtils.ailang` as a multi-byte substring search, **but shadowed at compile time** by the compiler's single-character `StringIndexOf(s, char_str [, start_pos])` intrinsic.
 
 **Examples:**
-```
-StringIndexOf("hello world", "world")   // → 6
-StringIndexOf("hello world", "xyz")     // → -1
-StringIndexOf("hello world", "")        // → 0
+```ailang
+// Single-character search (handled by compiler SSE2 intrinsic):
+StringIndexOf("hello world", "w")                               // → 6
+
+// Multi-character substring search (use MemMem directly):
+MemMem("hello world", 11, "world", 5)                           // → 6
 ```
 
 ---
 
-#### `StringContains`
+#### `StringContains` *(Shadowed by Single-Byte Compiler Built-In)*
 
 ```
 Function.StringContains
@@ -153,15 +153,7 @@ Function.StringContains
     Output: Integer          // 1 = found, 0 = not found
 ```
 
-Returns `1` if `needle` appears anywhere in `haystack`, `0` otherwise.
-Thin wrapper over `StringIndexOf` — use this when you only need
-presence/absence and not the position.
-
-**Examples:**
-```
-StringContains("hello world", "world")   // → 1
-StringContains("hello world", "xyz")     // → 0
-```
+Defined in `Library.StringUtils.ailang`, **but shadowed at compile time** by the compiler's single-character `StringContains(s, char_str)` intrinsic. Use `GreaterEqual(MemMem(hay, StringLength(hay), needle, StringLength(needle)), 0)` for multi-character substring checks.
 
 ---
 
@@ -274,6 +266,31 @@ StringRepeat("x",  0)    // → ""
 
 ---
 
+### FIELD SPLITTING
+
+---
+
+#### `StringSplitField`
+
+```
+Function.StringSplitField
+    Input:  s:     Address
+    Input:  delim: Integer   // ASCII byte value of delimiter (e.g. 44 for ',')
+    Input:  n:     Integer   // zero-based field index
+    Output: Address          // newly allocated field string, or "" if out of range
+```
+
+Extracts the `n`-th delimiter-separated field from `s` (where `delim` is an ASCII byte value such as `44` for `','` or `58` for `':'`). Returns an Arena-allocated string containing that field, or `""` if `n` exceeds the number of fields.
+
+**Examples:**
+```ailang
+f0 = StringSplitField("alice,30,engineer", 44, 0)   // → "alice"
+f1 = StringSplitField("alice,30,engineer", 44, 1)   // → "30"
+f2 = StringSplitField("alice,30,engineer", 44, 2)   // → "engineer"
+```
+
+---
+
 ## FUNCTION SUMMARY
 
 | Function | Input | Output | Description |
@@ -281,12 +298,13 @@ StringRepeat("x",  0)    // → ""
 | `StringToInt` | `s` | `Integer` | Parse decimal string to integer |
 | `StringStartsWith` | `s`, `prefix` | `Integer` | Prefix test |
 | `StringEndsWith` | `s`, `suffix` | `Integer` | Suffix test |
-| `StringIndexOf` | `haystack`, `needle` | `Integer` | First occurrence offset or -1 |
-| `StringContains` | `haystack`, `needle` | `Integer` | Presence test |
+| `StringIndexOf` | `haystack`, `char_str` | `Integer` | First occurrence of byte (compiler intrinsic; use `MemMem` for substrings) |
+| `StringContains` | `haystack`, `char_str` | `Integer` | Byte presence test (compiler intrinsic; use `MemMem` for substrings) |
 | `StringPadLeft` | `s`, `width`, `pad_char` | `Address` | Right-align with padding |
 | `StringPadRight` | `s`, `width`, `pad_char` | `Address` | Left-align with padding |
 | `StringTrim` | `s` | `Address` | Strip leading/trailing whitespace |
 | `StringRepeat` | `s`, `count` | `Address` | Repeat string N times |
+| `StringSplitField` | `s`, `delim`, `n` | `Address` | Extract `n`-th delimiter-separated field |
 
 ---
 

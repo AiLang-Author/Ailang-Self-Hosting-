@@ -103,27 +103,28 @@ Combining deep recursion with dynamic allocation:
 
 ```ailang
 Function.RecursiveAllocator {
-    Input: depth: Number
-    Input: max_depth: Number
+    Input: depth: Integer
+    Input: max_depth: Integer
+    Output: Integer
     Body: {
         IfCondition LessEqual(depth, max_depth) ThenBlock: {
-            // Allocate based on depth
+            // Allocate based on depth (use @ for LinkagePool field access)
             Branch depth {
                 Case 1: {
                     node = AllocateLinkage(LinkagePool.TinyPool)
-                    node.x = depth
+                    node@x = depth
                 }
                 Case 2: {
                     node = AllocateLinkage(LinkagePool.ChainNode)
-                    node.id = Multiply(depth, 100)
+                    node@id = Multiply(depth, 100)
                 }
                 Case 3: {
                     node = AllocateLinkage(LinkagePool.LargePool)
-                    node.data = Multiply(depth, 1000)
+                    node@data = Multiply(depth, 1000)
                 }
                 Default: {
                     node = AllocateLinkage(LinkagePool.ChainNode)
-                    node.value = depth
+                    node@value = depth
                 }
             }
             
@@ -290,21 +291,23 @@ FixedPool.ResultsMailbox {
     "slot3": Initialize=0
 }
 
-// Global communication variables
-send_value = 0
-recv_value = 0
-task_data = 0
-final_result = 0
+// Shared communication state across pipeline SubRoutines (must be in a FixedPool)
+FixedPool.PipelineIO {
+    "send_value":   Initialize=0, CanChange=True
+    "recv_value":   Initialize=0, CanChange=True
+    "task_data":    Initialize=0, CanChange=True
+    "final_result": Initialize=0, CanChange=True
+}
 
 SubRoutine.SendToCompute {
     IfCondition LessThan(ComputeMailbox.count, 4) ThenBlock: {
         pos = ComputeMailbox.tail
         
         Branch pos {
-            Case 0: { ComputeMailbox.slot0 = send_value }
-            Case 1: { ComputeMailbox.slot1 = send_value }
-            Case 2: { ComputeMailbox.slot2 = send_value }
-            Case 3: { ComputeMailbox.slot3 = send_value }
+            Case 0: { ComputeMailbox.slot0 = PipelineIO.send_value }
+            Case 1: { ComputeMailbox.slot1 = PipelineIO.send_value }
+            Case 2: { ComputeMailbox.slot2 = PipelineIO.send_value }
+            Case 3: { ComputeMailbox.slot3 = PipelineIO.send_value }
         }
         
         ComputeMailbox.tail = Modulo(Add(pos, 1), 4)
@@ -313,16 +316,16 @@ SubRoutine.SendToCompute {
 }
 
 SubRoutine.ReceiveFromCompute {
-    recv_value = 0
+    PipelineIO.recv_value = 0
     
     IfCondition GreaterThan(ComputeMailbox.count, 0) ThenBlock: {
         pos = ComputeMailbox.head
         
         Branch pos {
-            Case 0: { recv_value = ComputeMailbox.slot0 }
-            Case 1: { recv_value = ComputeMailbox.slot1 }
-            Case 2: { recv_value = ComputeMailbox.slot2 }
-            Case 3: { recv_value = ComputeMailbox.slot3 }
+            Case 0: { PipelineIO.recv_value = ComputeMailbox.slot0 }
+            Case 1: { PipelineIO.recv_value = ComputeMailbox.slot1 }
+            Case 2: { PipelineIO.recv_value = ComputeMailbox.slot2 }
+            Case 3: { PipelineIO.recv_value = ComputeMailbox.slot3 }
         }
         
         ComputeMailbox.head = Modulo(Add(pos, 1), 4)
@@ -332,8 +335,8 @@ SubRoutine.ReceiveFromCompute {
 
 SubRoutine.ComputationWorker {
     // Extract operation type and input from encoded task
-    operation = Divide(task_data, 1000)
-    input_val = Modulo(task_data, 1000)
+    operation = Divide(PipelineIO.task_data, 1000)
+    input_val = Modulo(PipelineIO.task_data, 1000)
     
     PrintMessage("[COMPUTE] Task received - Op ")
     PrintNumber(operation)
@@ -351,7 +354,7 @@ SubRoutine.ComputationWorker {
             is_prime = CheckPrime(fib_result)
             
             // Encode result
-            final_result = Add(Multiply(fib_result, 10), is_prime)
+            PipelineIO.final_result = Add(Multiply(fib_result, 10), is_prime)
         }
         Case 2: {
             PrintMessage("  [FACTORIAL PIPELINE]\n")
@@ -359,9 +362,9 @@ SubRoutine.ComputationWorker {
             
             // Conditional nested computation
             IfCondition LessThan(fact_result, 100) ThenBlock: {
-                final_result = ComputeSum(fact_result)
+                PipelineIO.final_result = ComputeSum(fact_result)
             } ElseBlock: {
-                final_result = fact_result
+                PipelineIO.final_result = fact_result
             }
         }
         Case 3: {
@@ -370,19 +373,19 @@ SubRoutine.ComputationWorker {
             
             // If prime, compute Fibonacci of that prime
             IfCondition EqualTo(is_prime, 1) ThenBlock: {
-                final_result = ComputeFibonacci(input_val)
+                PipelineIO.final_result = ComputeFibonacci(input_val)
             } ElseBlock: {
-                final_result = 0
+                PipelineIO.final_result = 0
             }
         }
         Default: {
             PrintMessage("  [UNKNOWN OPERATION]\n")
-            final_result = 0
+            PipelineIO.final_result = 0
         }
     }
     
     PrintMessage("[COMPUTE] Result: ")
-    PrintNumber(final_result)
+    PrintNumber(PipelineIO.final_result)
     PrintMessage("\n")
 }
 ```
@@ -394,11 +397,11 @@ SubRoutine.Orchestrator {
     PrintMessage("Launching pipeline...\n")
     
     // Stage 1: Submit tasks
-    send_value = 1008  // Fibonacci(8)
+    PipelineIO.send_value = 1008  // Fibonacci(8)
     RunTask(SendToCompute)
-    send_value = 2005  // Factorial(5)
+    PipelineIO.send_value = 2005  // Factorial(5)
     RunTask(SendToCompute)
-    send_value = 3017  // Prime check(17)
+    PipelineIO.send_value = 3017  // Prime check(17)
     RunTask(SendToCompute)
     
     // Stage 2: Process tasks
@@ -406,13 +409,13 @@ SubRoutine.Orchestrator {
     WhileLoop LessThan(cycles, 10) {
         IfCondition GreaterThan(ComputeMailbox.count, 0) ThenBlock: {
             RunTask(ReceiveFromCompute)
-            task_data = recv_value
+            PipelineIO.task_data = PipelineIO.recv_value
             
             // Process the task
             RunTask(ComputationWorker)
             
             // Send to results
-            send_value = final_result
+            PipelineIO.send_value = PipelineIO.final_result
             RunTask(SendToResults)
         }
         cycles = Add(cycles, 1)
@@ -431,41 +434,44 @@ SubRoutine.Orchestrator {
 
 ```ailang
 FixedPool.Mailbox {
-    "head": Initialize=0
-    "tail": Initialize=0
-    "count": Initialize=0
-    "slot0": Initialize=0
-    "slot1": Initialize=0
-    "slot2": Initialize=0
-    "slot3": Initialize=0
-    "slot4": Initialize=0
-    "slot5": Initialize=0
-    "slot6": Initialize=0
-    "slot7": Initialize=0
+    "head": Initialize=0, CanChange=True
+    "tail": Initialize=0, CanChange=True
+    "count": Initialize=0, CanChange=True
+    "send_value": Initialize=0, CanChange=True
+    "received": Initialize=0, CanChange=True
+    "consumer_sum": Initialize=0, CanChange=True
+    "slot0": Initialize=0, CanChange=True
+    "slot1": Initialize=0, CanChange=True
+    "slot2": Initialize=0, CanChange=True
+    "slot3": Initialize=0, CanChange=True
+    "slot4": Initialize=0, CanChange=True
+    "slot5": Initialize=0, CanChange=True
+    "slot6": Initialize=0, CanChange=True
+    "slot7": Initialize=0, CanChange=True
 }
 
 SubRoutine.MailboxSend {
-    // Input: send_value (global)
+    // Input: Mailbox.send_value
     
     IfCondition LessThan(Mailbox.count, 8) ThenBlock: {
         tail_pos = Mailbox.tail
         
         PrintMessage("  Sending ")
-        PrintNumber(send_value)
+        PrintNumber(Mailbox.send_value)
         PrintMessage(" to slot ")
         PrintNumber(tail_pos)
         PrintMessage("\n")
         
         // Store in appropriate slot
         Branch tail_pos {
-            Case 0: { Mailbox.slot0 = send_value }
-            Case 1: { Mailbox.slot1 = send_value }
-            Case 2: { Mailbox.slot2 = send_value }
-            Case 3: { Mailbox.slot3 = send_value }
-            Case 4: { Mailbox.slot4 = send_value }
-            Case 5: { Mailbox.slot5 = send_value }
-            Case 6: { Mailbox.slot6 = send_value }
-            Case 7: { Mailbox.slot7 = send_value }
+            Case 0: { Mailbox.slot0 = Mailbox.send_value }
+            Case 1: { Mailbox.slot1 = Mailbox.send_value }
+            Case 2: { Mailbox.slot2 = Mailbox.send_value }
+            Case 3: { Mailbox.slot3 = Mailbox.send_value }
+            Case 4: { Mailbox.slot4 = Mailbox.send_value }
+            Case 5: { Mailbox.slot5 = Mailbox.send_value }
+            Case 6: { Mailbox.slot6 = Mailbox.send_value }
+            Case 7: { Mailbox.slot7 = Mailbox.send_value }
         }
         
         // Advance tail (circular)
@@ -477,22 +483,22 @@ SubRoutine.MailboxSend {
 }
 
 SubRoutine.MailboxReceive {
-    // Output: received (global)
-    received = 0
+    // Output: Mailbox.received
+    Mailbox.received = 0
     
     IfCondition GreaterThan(Mailbox.count, 0) ThenBlock: {
         head_pos = Mailbox.head
         
         // Read from appropriate slot
         Branch head_pos {
-            Case 0: { received = Mailbox.slot0 }
-            Case 1: { received = Mailbox.slot1 }
-            Case 2: { received = Mailbox.slot2 }
-            Case 3: { received = Mailbox.slot3 }
-            Case 4: { received = Mailbox.slot4 }
-            Case 5: { received = Mailbox.slot5 }
-            Case 6: { received = Mailbox.slot6 }
-            Case 7: { received = Mailbox.slot7 }
+            Case 0: { Mailbox.received = Mailbox.slot0 }
+            Case 1: { Mailbox.received = Mailbox.slot1 }
+            Case 2: { Mailbox.received = Mailbox.slot2 }
+            Case 3: { Mailbox.received = Mailbox.slot3 }
+            Case 4: { Mailbox.received = Mailbox.slot4 }
+            Case 5: { Mailbox.received = Mailbox.slot5 }
+            Case 6: { Mailbox.received = Mailbox.slot6 }
+            Case 7: { Mailbox.received = Mailbox.slot7 }
         }
         
         // Advance head (circular)
@@ -500,7 +506,7 @@ SubRoutine.MailboxReceive {
         Mailbox.count = Subtract(Mailbox.count, 1)
     } ElseBlock: {
         PrintMessage("  No messages available\n")
-        received = -1
+        Mailbox.received = -1
     }
 }
 ```
@@ -512,7 +518,7 @@ SubRoutine.Producer {
     PrintMessage("Producer: Sending items\n")
     i = 0
     WhileLoop LessThan(i, 5) {
-        send_value = Add(i, 100)
+        Mailbox.send_value = Add(i, 100)
         RunTask(MailboxSend)
         i = Add(i, 1)
     }
@@ -524,17 +530,20 @@ SubRoutine.Consumer {
     j = 0
     WhileLoop LessThan(j, 5) {
         RunTask(MailboxReceive)
-        IfCondition GreaterThan(received, 0) ThenBlock: {
-            sum = Add(sum, received)
+        IfCondition GreaterThan(Mailbox.received, 0) ThenBlock: {
+            sum = Add(sum, Mailbox.received)
         }
         j = Add(j, 1)
     }
-    consumer_sum = sum
+    Mailbox.consumer_sum = sum
 }
 
-// Orchestrate
-RunTask(Producer)
-RunTask(Consumer)
+// Orchestrate (inside SubRoutine.Main)
+SubRoutine.Main {
+    RunTask(Producer)
+    RunTask(Consumer)
+}
+RunTask(Main)
 ```
 
 ---
@@ -557,9 +566,9 @@ Fork GreaterThan(maze_a, 3) TrueBlock: {
             node3 = AllocateLinkage(LinkagePool.DataNode)
             maze_count = 3
             
-            node1.value = 555
-            node2.value = 1010
-            node3.value = 2020
+            node1@value = 555
+            node2@value = 1010
+            node3@value = 2020
             
             PrintMessage("Triple Fork executed\n")
         } FalseBlock: {
@@ -629,8 +638,8 @@ WhileLoop LessThan(loop_counter, 100) {
     // Conditional allocation
     IfCondition EqualTo(Modulo(loop_counter, 2), 1) ThenBlock: {
         node = AllocateLinkage(LinkagePool.ChainNode)
-        node.id = loop_counter
-        node.value = Multiply(loop_counter, 10)
+        node@id = loop_counter
+        node@value = Multiply(loop_counter, 10)
         loop_items = Add(loop_items, 1)
         
         // Break after threshold
@@ -650,7 +659,9 @@ WhileLoop LessThan(loop_counter, 100) {
 
 ## Error Recovery Patterns
 
-### Try-Catch with Nested Operations
+> **Compiler Status (`./ailang.x`):** In the current self-hosting compiler, `TryBlock:` / `CatchError:` / `FinallyBlock:` is parsed as a structural control-flow stub (`CompileStmt_Try` executes `TryBlock`, unconditionally jumps over `CatchError:`, and runs `FinallyBlock`; there is no runtime exception throwing). For real fallback logic in production code, check return status codes (`0` / `-1`) with `IfCondition` or `Fork`.
+
+### Try-Catch Syntax with Nested Operations
 
 ```ailang
 try_result = 0
@@ -658,17 +669,17 @@ try_result = 0
 TryBlock: {
     // Risky operation
     risky = AllocateLinkage(LinkagePool.LargePool)
-    risky.data = 1515
+    risky@data = 1515
     
     // Nested allocation in try
     Fork True TrueBlock: {
         inner = AllocateLinkage(LinkagePool.ChainNode)
-        inner.id = 999
+        inner@id = 999
     } FalseBlock: {
         // Never runs
     }
     
-    try_result = risky.data
+    try_result = risky@data
     PrintMessage("Try block succeeded\n")
     
 } CatchError: {
@@ -1044,21 +1055,25 @@ SubRoutine.RunStabilityTest {
     }
 }
 
-RunTask(RunStabilityTest)
+SubRoutine.Main {
+    RunTask(RunStabilityTest)
 
-// Final report
-PrintMessage("\n========================================\n")
-PrintMessage("STABILITY TEST COMPLETE\n")
-PrintMessage("========================================\n")
-PrintMessage("Iterations: ")
-PrintNumber(Stats.total_iterations)
-PrintMessage("\nMax Depth: ")
-PrintNumber(Stats.max_depth)
-PrintMessage("\nFunction Calls: ")
-PrintNumber(Stats.exec_count)
-PrintMessage("\nMath Operations: ")
-PrintNumber(Stats.operations)
-PrintMessage("\n")
+    // Final report
+    PrintMessage("\n========================================\n")
+    PrintMessage("STABILITY TEST COMPLETE\n")
+    PrintMessage("========================================\n")
+    PrintMessage("Iterations: ")
+    PrintNumber(Stats.total_iterations)
+    PrintMessage("\nMax Depth: ")
+    PrintNumber(Stats.max_depth)
+    PrintMessage("\nFunction Calls: ")
+    PrintNumber(Stats.exec_count)
+    PrintMessage("\nMath Operations: ")
+    PrintNumber(Stats.operations)
+    PrintMessage("\n")
+}
+
+RunTask(Main)
 ```
 
 **Results:**

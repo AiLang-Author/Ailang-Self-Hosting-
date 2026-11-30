@@ -1,4 +1,6 @@
-# SPIR-V Backend for AILang Compiler
+# SPIR-V Backend for AILang Compiler *(Exploratory Design Proposal)*
+
+> **Implementation Status (`./ailang.x`):** This document is an early feasibility and brainstorming note written during the Python-compiler era (`ailang_compiler/modules/`). The self-hosting compiler (`./ailang.x`) does not currently include a SPIR-V compiler backend; GPU work in this repository uses `LibraryImport.VulkanClient` (`Librarys/Library.VulkanClient.ailang`), `Librarys/Accel/`, and `Librarys/Drivers/AMDGPU/`.
 
 ## SPIR-V Generation Complexity: **MEDIUM** 
 

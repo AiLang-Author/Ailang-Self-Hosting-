@@ -1,5 +1,7 @@
 # AiLang Loop Concurrency Model — v1.1
 
+> **Implementation Status (`./ailang.x`):** This document is a **design specification** for language-level `Loop*` actor concurrency (`LoopMain`, `LoopActor`, `LoopSpawn`, `LoopSend`, `LoopReceive`, etc.). These `Loop*` primitives are **not** currently compiled by the self-hosting x86-64 compiler (`./ailang.x`). For working multithreading, mutexes, and ring-buffer actor mailboxes today, use `LibraryImport.ThreadTrampoline` (documented in `AILANG Concurrency and Systems Program.md`).
+
 ## 0. Scope
 This document specifies the **Loop Concurrency Model** for AiLang:
 - Entities
@@ -57,124 +59,116 @@ It is language-level and implementation-independent. It does **not** define OS t
 Example:
 ```ailang
 LoopFlow.Send(consumer, data, pressure: "adaptive")
-4. Scheduling
+```
+
+---
+
+## 4. Scheduling
 Cooperative within a worker thread; work-stealing MAY distribute loops across workers.
 
 A loop yields when:
+- it executes `LoopYield`
+- its message handler returns
+- it blocks on `LoopJoin`, `LoopSelect`, or timeouts
 
-it executes LoopYield
-
-its message handler returns
-
-it blocks on LoopJoin, LoopSelect, or timeouts
-
-Fairness
+### Fairness
 Implementations SHOULD provide local fairness: each runnable loop eventually runs.
 
-Deterministic Replay
-With the replay flag, the scheduler records (timestamp, source, payload hash) for each delivery and MUST replay them in the same order given identical inputs.
+### Deterministic Replay
+With the replay flag, the scheduler records `(timestamp, source, payload hash)` for each delivery and MUST replay them in the same order given identical inputs.
 
-5. Control Primitives
-LoopContinue — Run repeatedly until interrupted.
+---
 
-LoopYield([delay]) — Cooperative yield; optional delay.
-
-LoopSequence — Step-wise sequential execution.
-
-LoopTransaction — Atomic block with OnFailure rollback.
+## 5. Control Primitives
+- `LoopContinue` — Run repeatedly until interrupted.
+- `LoopYield([delay])` — Cooperative yield; optional delay.
+- `LoopSequence` — Step-wise sequential execution.
+- `LoopTransaction` — Atomic block with `OnFailure` rollback.
 
 Example:
-
-ailang
-Copy code
+```ailang
 LoopTransaction {
   Step1: ...
   Step2: ...
 } OnFailure {
   PrintMessage("Transaction rolled back")
 }
-6. Lifecycle
-LoopSpawn(Type, init?) — Create and start a loop.
+```
 
-LoopJoin(loop, timeout?) — Cooperatively wait for completion.
+---
 
-LoopInterrupt(loop, signal) — Request cancellation; observed at yield/message boundaries.
+## 6. Lifecycle
+- `LoopSpawn(Type, init?)` — Create and start a loop.
+- `LoopJoin(loop, timeout?)` — Cooperatively wait for completion.
+- `LoopInterrupt(loop, signal)` — Request cancellation; observed at yield/message boundaries.
 
-7. Errors, Time & Selection
-LoopCatch { … } OnError e { … } — Error boundary.
+---
 
-LoopTimeout(ms) { … } OnTimeout { … } — Executes with a deadline.
-
-LoopSelect { … } — Wait on multiple channels or timeout.
+## 7. Errors, Time & Selection
+- `LoopCatch { … } OnError e { … }` — Error boundary.
+- `LoopTimeout(ms) { … } OnTimeout { … }` — Executes with a deadline.
+- `LoopSelect { … }` — Wait on multiple channels or timeout.
 
 Example:
-
-ailang
-Copy code
+```ailang
 LoopSelect {
   case Ch1: Handle1()
   case Ch2: Handle2()
   timeout 500: HandleTimeout()
 }
-8. Synchronization
-LoopBarrier — Waits for N participants; runs OnComplete once.
+```
 
-9. Memory Model & Ownership
-Exactly one loop owns a datum at a time.
+---
 
-Ownership transfer is explicit via messages.
+## 8. Synchronization
+- `LoopBarrier` — Waits for N participants; runs `OnComplete` once.
 
-Borrowed references are read-only and MUST NOT escape scope.
+---
 
-No global mutable state; wrap globals in pools.
+## 9. Memory Model & Ownership
+- Exactly one loop owns a datum at a time.
+- Ownership transfer is explicit via messages.
+- Borrowed references are read-only and MUST NOT escape scope.
+- No global mutable state; wrap globals in pools.
+- Large messages SHOULD use move semantics or buffer pools.
 
-Large messages SHOULD use move semantics or buffer pools.
+---
 
-10. Performance Guidance (Non-Normative)
-Prefer batching (LoopFlow) for high-rate producers.
+## 10. Performance Guidance (Non-Normative)
+- Prefer batching (`LoopFlow`) for high-rate producers.
+- Co-locate chatty actors to reduce cross-core traffic.
+- Use NUMA hints where available.
 
-Co-locate chatty actors to reduce cross-core traffic.
+---
 
-Use NUMA hints where available.
+## Appendix A — Edge Cases
+- **Mailbox Full**
+  - Default `"reject"`: send fails; no partial enqueue.
+  - `"block"`: sender yields until space available.
+  - `"adaptive"`: producer slows/chunks.
+- **Reply Without Sender**
+  - Compile-time error or runtime panic. Never silent.
+- **Timeout vs Interrupt**
+  - If both trigger, interrupt wins.
+- **Transaction in Handler**
+  - On failure, `OnFailure` executes, no message loss/duplication.
 
-Appendix A — Edge Cases
-Mailbox Full
+---
 
-Default "reject": send fails; no partial enqueue.
+## Appendix B — Conformance Checklist
+- [ ] Per-sender FIFO preserved
+- [ ] At-most-once delivery
+- [ ] `LoopJoin` is cooperative
+- [ ] Timeout fires exactly once
+- [ ] Ownership transfer enforced
+- [ ] Replay mode deterministic
 
-"block": sender yields until space available.
+---
 
-"adaptive": producer slows/chunks.
+## Appendix C — Examples
 
-Reply Without Sender
-
-Compile-time error or runtime panic. Never silent.
-
-Timeout vs Interrupt
-
-If both trigger, interrupt wins.
-
-Transaction in Handler
-
-On failure, OnFailure executes, no message loss/duplication.
-
-Appendix B — Conformance Checklist
- Per-sender FIFO preserved
-
- At-most-once delivery
-
- LoopJoin is cooperative
-
- Timeout fires exactly once
-
- Ownership transfer enforced
-
- Replay mode deterministic
-
-Appendix C — Examples
-Actor Counter
-ailang
-Copy code
+### Actor Counter
+```ailang
 LoopActor.Counter {
   count = 0
   LoopReceive m {
@@ -189,12 +183,12 @@ LoopMain.App {
   r = LoopSend(a, "get")
   PrintNumber(r)
 }
-Producer / Consumer with Backpressure
-ailang
-Copy code
+```
+
+### Producer / Consumer with Backpressure
+```ailang
 producer = LoopSpawn(LoopActor.Producer)
 consumer = LoopSpawn(LoopActor.Consumer)
 
 LoopFlow.Send(consumer, data_chunk, pressure: "adaptive")
-
-
+```

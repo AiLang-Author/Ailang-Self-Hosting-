@@ -1,235 +1,122 @@
 # Library.Trees(ailang)
 
 ## NAME
-`Library.Trees` — B-tree with page-size multiple nodes, sorted keys, and range scans
+`Library.Trees` — self-balancing `AVL.*` and multi-way `BTree.*` search trees (`Librarys/Library.Trees.ailang`)
 
 ## SYNOPSIS
-```
+```ailang
 LibraryImport.Trees
 ```
-> Requires: `LibraryImport.Arrays`
+> Requires: `LibraryImport.Arrays` (pulled in by `Library.Trees.ailang`)
 
 ## DESCRIPTION
-Trees implements a classic **B-tree** — a balanced multi-way search tree where each node is a multiple of the page size (4096 bytes) for optimal disk and cache locality. The tree stores sorted key-value pairs and supports point queries, predecessor/successor, and range scans.
 
-The B-tree is general-purpose: suitable as a database index, an in-memory sorted dictionary, or a backing store for ordered collections.
+`Librarys/Library.Trees.ailang` provides two string-keyed search tree implementations built on `Library.Arrays`:
 
-| Property | Detail |
-|---|---|
-| Node size | 4096 bytes (one page), configurable in multiples |
-| Branching factor | ~200–500 keys per node (depends on key/value size) |
-| Min fill | ceil(b/2) keys per node (except root) |
-| Key type | Integer (64-bit signed) |
-| Value type | Address (Any) |
-| Duplicate keys | Not allowed (overwrite on insert) |
-| Order | Ascending |
-| Height | O(log n), typically 2–4 for millions of entries |
+1. **`AVL.*`** — height-balanced binary search tree storing `(key: Address, value: Address)` string pairs with automatic single/double rotations on insert.
+2. **`BTree.*`** — order-parameterized multi-way search tree storing sorted `(key: Address, value: Address)` pairs in `Array`-backed nodes with child splitting.
 
-## FUNCTIONS
+> **Implementation & Known Bug Note:**
+> 1. An earlier draft of this manpage described a page-sized integer-keyed `Trees.new` / `Trees.insert` / `Trees.range` API. The actual functions implemented in `Librarys/Library.Trees.ailang` are the `AVL.*` and `BTree.*` functions documented below.
+> 2. `Librarys/Library.Trees.ailang` line 73 (`AVL.UpdateHeight`) currently contains a legacy 0-argument `ReturnValue()` statement which must be changed to `ReturnValue(0)` before `./ailang.x` will parse `LibraryImport.Trees`.
 
-### Lifecycle
+---
 
+## AVL TREE API (`AVL.*`)
+
+### `AVL.Create`
 ```
-Function.Trees.new
-    Input:  —
-    Output: Address  (B-tree handle)
+Function.AVL.Create
+    Output: Address (AVL tree handle)
 ```
-Creates an empty B-tree with default page size (4096 bytes).
+Allocates and returns an empty AVL tree handle (`root`, `size`, `height`).
 
+### `AVL.Insert`
 ```
-Function.Trees.newPageSize
-    Input:  pageSize: Integer
-    Output: Address
-```
-Creates a B-tree with a custom node page size. `pageSize` must be ≥ 512 and a power of two. Larger pages increase branching factor at the cost of more work per split/merge.
-
-```
-Function.Trees.free
+Function.AVL.Insert
     Input:  tree: Address
-    Output: —
+    Input:  key: Address (NUL-terminated string)
+    Input:  value: Address (NUL-terminated string)
+    Output: Integer (1 on new insert, 0 on update of existing key)
 ```
-Recursively frees all nodes and the tree handle. Does NOT free stored values.
+Inserts or updates `(key, value)` (storing owned string copies) and rebalances the path from the root using `AVL.RotateLeft` / `AVL.RotateRight`.
 
-### Write Operations
-
+### `AVL.Search`
 ```
-Function.Trees.insert
-    Input:  tree: Address, key: Integer, value: Address
-    Output: Integer  (1 = inserted, 0 = replaced)
-```
-Inserts a key-value pair. If the key already exists, the value is overwritten and 0 is returned. Triggers node splits as needed to maintain the B-tree invariants.
-
-```
-Function.Trees.remove
-    Input:  tree: Address, key: Integer
-    Output: Integer  (1 = removed, 0 = not found)
-```
-Removes the entry with the given key. Triggers node merges or redistributions to maintain the minimum fill invariant. Returns 1 if the key was found and removed.
-
-### Read Operations
-
-```
-Function.Trees.find
-    Input:  tree: Address, key: Integer
-    Output: Address  (value, or nil)
-```
-Exact-match lookup. Returns the associated value or nil.
-
-```
-Function.Trees.has
-    Input:  tree: Address, key: Integer
-    Output: Integer  (1 = present, 0 = absent)
-```
-Boolean existence check — cheaper than `find` when the value is not needed.
-
-```
-Function.Trees.min
+Function.AVL.Search
     Input:  tree: Address
-    Output: Address  (value at minimum key, or nil if empty)
+    Input:  key: Address (NUL-terminated string)
+    Output: Address (stored value string pointer, or Collections.XNULL = -1 if not found)
 ```
 
+### Internal / Node Helpers
+- `AVL.CreateNode(key, value)` — allocates a 5-slot node (`key`, `value`, `left`, `right`, `height`)
+- `AVL.GetHeight(node)` — returns node height (`0` for empty node)
+- `AVL.GetBalance(node)` — returns `height(left) - height(right)`
+- `AVL.RotateRight(tree, y)` / `AVL.RotateLeft(tree, x)` — tree rotation helpers
+
+---
+
+## B-TREE API (`BTree.*`)
+
+### `BTree.Create`
 ```
-Function.Trees.max
+Function.BTree.Create
+    Input:  order: Integer (minimum degree t, e.g. 4)
+    Output: Address (BTree handle)
+```
+Creates an empty B-Tree with minimum degree `order` (max `2 * order - 1` keys per node).
+
+### `BTree.Insert`
+```
+Function.BTree.Insert
     Input:  tree: Address
-    Output: Address  (value at maximum key, or nil if empty)
+    Input:  key: Address (NUL-terminated string)
+    Input:  value: Address (NUL-terminated string)
+    Output: Integer (1 on insert)
+```
+Inserts `(key, value)` into `tree`, splitting full root/child nodes via `BTree.SplitChild` and `BTree.InsertNonFull`.
+
+### `BTree.Search`
+```
+Function.BTree.Search
+    Input:  node: Address (pass RDMEM_64(tree, 0) or root node from Array.Get(tree, 0))
+    Input:  key: Address (NUL-terminated string)
+    Output: Address (value pointer, or Collections.XNULL = -1 if not found)
 ```
 
-```
-Function.Trees.minKey
-    Input:  tree: Address
-    Output: Integer  (minimum key, undefined if empty)
-```
-
-```
-Function.Trees.maxKey
-    Input:  tree: Address
-    Output: Integer  (maximum key, undefined if empty)
-```
-
-### Predecessor / Successor
-
-```
-Function.Trees.successor
-    Input:  tree: Address, key: Integer
-    Output: Integer  (next larger key, or key itself if none)
-```
-Finds the smallest key strictly greater than `key`. Returns `key` unchanged if there is no successor.
-
-```
-Function.Trees.predecessor
-    Input:  tree: Address, key: Integer
-    Output: Integer  (next smaller key, or key itself if none)
-```
-Finds the largest key strictly less than `key`.
-
-```
-Function.Trees.successorValue
-    Input:  tree: Address, key: Integer
-    Output: Address  (value at successor key, or nil)
-```
-
-```
-Function.Trees.predecessorValue
-    Input:  tree: Address, key: Integer
-    Output: Address  (value at predecessor key, or nil)
-```
-
-### Range Scans
-
-```
-Function.Trees.range
-    Input:  tree: Address, low: Integer, high: Integer, inclusive: Integer
-    Output: Address  (TArray of values in key order)
-```
-Returns all values whose keys are in `[low, high]` (if `inclusive`=1) or `(low, high)` (if `inclusive`=0). The result is a TArray of Address values. Caller must free the returned array.
-
-```
-Function.Trees.rangeKeys
-    Input:  tree: Address, low: Integer, high: Integer, inclusive: Integer
-    Output: Address  (TArray of Integer keys in order)
-```
-Like `range` but returns the keys.
-
-```
-Function.Trees.rangePairs
-    Input:  tree: Address, low: Integer, high: Integer, inclusive: Integer
-    Output: Address  (TArray of key-value structs)
-```
-Returns interleaved key-value pairs: [k1, v1, k2, v2, …].
-
-### Size
-
-```
-Function.Trees.size
-    Input:  tree: Address
-    Output: Integer  (number of entries)
-```
-
-```
-Function.Trees.height
-    Input:  tree: Address
-    Output: Integer  (tree height: leaf=1, root-only=1)
-```
-
-```
-Function.Trees.nodeCount
-    Input:  tree: Address
-    Output: Integer  (total nodes in the tree)
-```
-
-### Iteration
-
-```
-Function.Trees.forEach
-    Input:  tree: Address, callback: Address, userdata: Address
-    Output: —
-```
-In-order traversal calling `callback(key, value, userdata)` for each entry. The tree must not be modified during traversal.
-
-## MEMORY
-
-| Allocation | Size | Freed by |
-|---|---|---|
-| Tree handle | ~40 bytes | `free` |
-| Internal nodes | pageSize each | `free` (recursive) |
-| Leaf nodes | pageSize each | `free` (recursive) |
-| Range result TArray | variable | Caller |
+---
 
 ## EXAMPLE
 
 ```ailang
 LibraryImport.Trees
-LibraryImport.String
 
-Trees.new  → tree
+SubRoutine.Main {
+    Arena_Init()
 
-# Insert
-Trees.insert  tree  100  (String.literal "apple")   → _
-Trees.insert  tree  200  (String.literal "banana")  → _
-Trees.insert  tree  150  (String.literal "cherry")  → _
+    // B-Tree example (order = 4)
+    bt = BTree.Create(4)
+    BTree.Insert(bt, "apple",  "100")
+    BTree.Insert(bt, "banana", "200")
+    BTree.Insert(bt, "cherry", "150")
 
-# Lookup
-Trees.find  tree  150  → v
-String.print  v  # cherry
+    root = Array.Get(bt, 0)
+    val  = BTree.Search(root, "cherry")
+    IfCondition NotEqual(val, Collections.XNULL) ThenBlock: {
+        PrintMessage(val)   // 150
+        PrintMessage("\n")
+    }
+}
 
-# Range scan
-Trees.rangeKeys  tree  100  200  1  → keys
-# keys = [100, 150, 200]
-
-# Successor
-Trees.successor  tree  100  → next  # 150
-
-Trees.size   tree  → n  # 3
-Trees.free   tree
+RunTask(Main)
 ```
 
-## SEE ALSO
-`Library.SortedSet` — ordered unique-key set (often backed by Trees)
-`Library.Arrays` / `Library.Array` — used internally for node storage and range results
-`Library.Hash` — modern unordered key-value storage (preferred over the deprecated HashMap)
+---
 
-## VERSION
-2026-05-15 — initial specification (Phase 1 Tier 1)
+## SEE ALSO
+- `Library.Arrays` / `Library.Array` — underlying dynamic array and collection primitives
+- `Library.Hash` — open-addressing CRC32 hash table for unordered O(1) key-value lookup
 
 ## COPYRIGHT
 Copyright (c) 2026 Sean Collins, 2 Paws Machine and Engineering.

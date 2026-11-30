@@ -38,8 +38,8 @@ HTTP.Get(url, headers_str)  → Address (body String) or 0
 ```
 
 Sends a GET request, drains the response body into a single heap-allocated
-string, and returns it. Returns **0** on failure (curl spawn failure, non-200
-status, etc.). The caller must `Deallocate` the returned string.
+string, and returns it regardless of HTTP status code. Returns **0** only on
+spawn/pipe/config failure.
 
 ### POST
 
@@ -61,31 +61,27 @@ HTTP.GetStream(url, headers_str, conn_to, max_to)  → Address (handle) or 0
 HTTP.PostStream(url, headers_str, body_str, conn_to, max_to)  → Address (handle) or 0
 ```
 
-Spawns `curl` and returns a **stream handle** (40-byte heap allocation). The
-handle is opaque; pass it to `ReadLine`/`ReadLineTimeout`/`CloseStream`.
+Spawns `curl` and returns a **stream handle** (96-byte heap allocation). The
+handle is opaque; pass it to `ReadLine`/`ReadLineTimeout`/`GetStatus`/`CloseStream`.
 
 Parameters:
 - `url` — null-terminated URL string
 - `headers_str` — newline-separated header lines, or 0 for none
 - `body_str` — request body (PostStream only), or 0
-- `conn_to` — reserved (passed through, not used by curl build currently)
-- `max_to` — reserved (passed through)
+- `conn_to` — connect timeout in milliseconds (converted to whole seconds for `--connect-timeout`, default 10s when `<= 0`)
+- `max_to` — total request timeout in milliseconds (converted to whole seconds for `-m`, default 180s when `<= 0`)
 
-The curl command assembled is:
-```
-/usr/bin/curl -sS -N --limit-rate 1M --connect-timeout 10 -m 180 \
-    [-X POST --data-binary @- -H "Expect:"] \
-    [-H "<each header line>"] \
-    <url>
-```
+To keep sensitive URLs and `Authorization` headers out of `/proc/<pid>/cmdline`, headers and the URL are piped to curl via `-K /dev/fd/3` (and scrubbed in parent memory), while curl reports HTTP status metadata on `/dev/fd/4` (`-w "%output{/dev/fd/4}..."`).
 
-Key flags:
-- `-sS` — silent but show errors
-- `-N` — disable buffering (required for streaming SSE)
-- `--limit-rate 1M` — cap download at 1 MB/s
-- `--connect-timeout 10` — 10-second connect timeout
-- `-m 180` — 180-second total timeout
-- `-H "Expect:"` — suppresses curl's automatic `Expect: 100-continue` header for POST bodies > 1024 bytes
+### Status & Metadata Inspection (Streaming Handles)
+
+```
+HTTP.GetStatus(handle)      → Integer (HTTP status code, e.g. 200, or 0)
+HTTP.GetRetryAfter(handle)  → Integer (Retry-After seconds, or 0)
+HTTP.GetExitCode(handle)    → Integer (curl process exit code)
+HTTP.GetRequestId(handle)   → Address (request-id string, or 0)
+HTTP.GetErrorMsg(handle)    → Address (curl error message string, or 0)
+```
 
 ### Reading lines
 
@@ -184,15 +180,18 @@ The library uses raw syscall numbers: `SYS_READ`(0), `SYS_WRITE`(1),
 
 ```ailang
 LibraryImport.HTTP
-LibraryImport.StringUtils
 
-body = HTTP.Get("http://example.com/api/status", 0)
-IfCondition EqualTo(body, 0) ThenBlock: {
-    StringUtils.PrintString "[ERROR] HTTP.Get failed\n"
-    ReturnValue(1)
+SubRoutine.Main {
+    Arena_Init()
+    body = HTTP.Get("http://example.com/api/status", 0)
+    IfCondition EqualTo(body, 0) ThenBlock: {
+        PrintMessage("[ERROR] HTTP.Get failed\n")
+        Exit(1)
+    }
+    PrintMessage(body)
 }
-StringUtils.PrintString body
-Deallocate body, 0
+
+RunTask(Main)
 ```
 
 ## EXAMPLE: One-shot POST with JSON
@@ -200,52 +199,65 @@ Deallocate body, 0
 ```ailang
 LibraryImport.HTTP
 LibraryImport.JSON
-LibraryImport.StringUtils
 
-# Build JSON body
-JSON.NewObject → payload
-JSON.SetString payload "prompt" "Hello"
-JSON.SetNumber payload "max_tokens" "256"
-body_json = JSON.Serialize(payload)
+SubRoutine.Main {
+    Arena_Init()
 
-# Headers
-hdr = "Content-Type: application/json\nAuthorization: Bearer sk-...\n"
+    // Build JSON body
+    payload = JSON.NewObject()
+    JSON.SetString(payload, "prompt", "Hello")
+    JSON.SetNumber(payload, "max_tokens", 256)
+    body_json = JSON.Serialize(payload)
 
-resp = HTTP.Post("https://api.example.com/v1/chat", hdr, body_json)
-# ... use resp ...
-Deallocate body_json, 0
-JSON.Free payload
-Deallocate resp, 0
+    // Headers
+    hdr = "Content-Type: application/json\nAuthorization: Bearer sk-...\n"
+
+    resp = HTTP.Post("https://api.example.com/v1/chat", hdr, body_json)
+    IfCondition NotEqual(resp, 0) ThenBlock: {
+        PrintMessage(resp)
+    }
+    JSON.Free(payload)
+}
+
+RunTask(Main)
 ```
 
 ## EXAMPLE: Streaming SSE
 
 ```ailang
 LibraryImport.HTTP
-LibraryImport.StringUtils
 
-hdr = "Authorization: Bearer sk-...\nContent-Type: application/json\n"
-body_json = ...  # serialized JSON request
-handle = HTTP.PostStream("https://api.example.com/v1/stream", hdr, body_json, 10000, 900000)
-IfCondition EqualTo(handle, 0) ThenBlock: {
-    StringUtils.PrintString "[ERROR] PostStream failed\n"
-    ReturnValue(1)
+SubRoutine.Main {
+    Arena_Init()
+
+    hdr = "Authorization: Bearer sk-...\nContent-Type: application/json\n"
+    body_json = "{\"stream\":true}"
+    handle = HTTP.PostStream("https://api.example.com/v1/stream", hdr, body_json, 10000, 900000)
+    IfCondition EqualTo(handle, 0) ThenBlock: {
+        PrintMessage("[ERROR] PostStream failed\n")
+        Exit(1)
+    }
+
+    line_buf = Allocate(1048576)  // 1 MB line buffer
+    WhileLoop 1 {
+        line_len = HTTP.ReadLineTimeout(handle, line_buf, 1048575, 15)
+        IfCondition LessThan(line_len, 0) ThenBlock: {
+            IfCondition EqualTo(line_len, -1) ThenBlock: { BreakLoop }     // EOF
+            IfCondition EqualTo(line_len, -2) ThenBlock: { ContinueLoop }  // timeout, retry
+        }
+        IfCondition GreaterThan(line_len, 0) ThenBlock: {
+            WRMEM_8(line_buf, line_len, 0)  // null-terminate
+            // Process line_buf (e.g. "data: {...}")
+            PrintMessage(line_buf)
+            PrintMessage("\n")
+        }
+    }
+    status = HTTP.GetStatus(handle)
+    HTTP.CloseStream(handle)
+    Deallocate(line_buf, 1048576)
 }
 
-line_buf = Allocate(1048576)  # 1 MB line buffer
-WhileLoop 1 {
-    line_len = HTTP.ReadLineTimeout(handle, line_buf, 1048575, 15)
-    IfCondition LessThan(line_len, 0) ThenBlock: {
-        IfCondition EqualTo(line_len, -1) ThenBlock: { BreakLoop }  # EOF
-        IfCondition EqualTo(line_len, -2) ThenBlock: { ContinueLoop }  # timeout, retry
-    }
-    IfCondition GreaterThan(line_len, 0) ThenBlock: {
-        SetByte line_buf line_len 0  # null-terminate
-        # Process line_buf (e.g. "data: {...}")
-    }
-}
-HTTP.CloseStream(handle)
-Deallocate line_buf, 1048576
+RunTask(Main)
 ```
 
 ---

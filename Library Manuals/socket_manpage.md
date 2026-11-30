@@ -19,9 +19,9 @@ Two address families are supported:
 
 | Family | Constant | Use |
 |--------|----------|-----|
-| IPv4 | `AF_INET` (2) | TCP to remote hosts |
-| IPv6 | `AF_INET6` (10) | TCP via IPv6 |
-| Unix | `AF_UNIX` (1) | Local IPC (abstract namespace supported) |
+| IPv4 | `SocketConstants.AF_INET` (2) | TCP to remote hosts |
+| IPv6 | `SocketConstants.AF_INET6` (10) | TCP via IPv6 |
+| Unix | `1` (`AF_UNIX`) | Local IPC (pass literal `1`; abstract namespace `@name` supported) |
 
 All functions return raw syscall results. Errors are reported as negative
 return values; the library prints diagnostic messages to stdout on failure.
@@ -132,11 +132,14 @@ Calls `setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, ...)`. Allocates a temporary
 ### Parse an IP string
 
 ```
-Socket.ParseIPAddress(ip_str)  → Address (32-byte array of 4 Integers)
+Socket.ParseIPAddress(ip_str)  → Address (32-byte raw buffer of 4 Integers)
 ```
 
-Parses `"x.x.x.x"` into a 4-element array. Each element is an 8-byte integer
-(use `ArrayGet` to retrieve). The caller must `ArrayDestroy` the result.
+Parses `"x.x.x.x"` into a 32-byte raw buffer (`Allocate(32)`) containing four
+8-byte integers at byte offsets `0, 8, 16, 24`. Read octets with
+`RDMEM_64(parts, Multiply(i, 8))` and free with `Deallocate(parts, 32)` (do
+**not** use `ArrayGet` or `ArrayDestroy` on the returned pointer, as it has no
+8-byte `ArrayCreate` header).
 
 ### Close
 
@@ -199,10 +202,39 @@ Calls `listen(sock, backlog)`.
 
 ```
 Socket.Accept(sock)  → Integer (client fd, or -1 on failure)
+Socket.Accept4(sock, flags)  → Integer (client fd, or < 0 on failure)
 ```
 
-Calls `accept(sock, NULL, NULL)`. Returns a **new fd** for the accepted
-connection. The caller must `Socket.Close` the returned fd when done.
+`Socket.Accept(sock)` calls `accept(sock, NULL, NULL)` and sleeps 100ms
+(`nanosleep`) if `accept` returns `< 0`. For non-blocking/epoll server loops,
+use `Socket.Accept4(sock, SockOpt.SOCK_NONBLOCK)` which invokes `accept4`
+(syscall 288) directly without sleeping.
+
+---
+
+## SERVER OPTIONS, NON-BLOCKING I/O & EPOLL
+
+`Library.Socket` also exports high-throughput TCP server and `epoll` helpers
+(backed by `FixedPool.SockOpt` and `FixedPool.EpollC`):
+
+```
+Socket.SetSockInt(fd, level, optname, val)  → Integer
+Socket.SetReuseAddr(fd)                     → Integer
+Socket.SetTcpNoDelay(fd)                    → Integer
+Socket.SetKeepAlive(fd)                     → Integer
+Socket.BindInet(fd, port)                   → Integer (binds 0.0.0.0:port)
+Socket.Accept4(fd, flags)                   → Integer (client fd or -errno)
+Socket.RecvNB(fd, buf, max_len)             → Integer (raw read without log spam)
+Socket.SendNB(fd, buf, len)                 → Integer (sendto with MSG_NOSIGNAL)
+
+Epoll.Create()                              → Integer (epoll_create1 fd)
+Epoll.Add(epfd, fd, events, data)           → Integer
+Epoll.Mod(epfd, fd, events, data)           → Integer
+Epoll.Del(epfd, fd)                         → Integer
+Epoll.Wait(epfd, events_buf, max_ev, to_ms) → Integer (ready count)
+Epoll.EventsAt(events_buf, idx)             → Integer (32-bit event mask at slot idx)
+Epoll.DataAt(events_buf, idx)               → Integer (64-bit user data at slot idx)
+```
 
 ---
 
@@ -260,10 +292,10 @@ operation would block. The caller must implement polling or an event loop.
 
 | Allocation | Size | Freed by |
 |-----------|------|----------|
-| `CreateAddr` result | 16 bytes | **Caller** (`Deallocate`) |
-| `CreateAddrUnix` result | 110 bytes | **Caller** (`Deallocate`) |
-| `ParseIPAddress` result | 32 bytes (4×8) | **Caller** (`ArrayDestroy`) |
-| `RecvMsg` result | Variable | **Caller** (`Deallocate`) |
+| `CreateAddr` result | 16 bytes | **Caller** (`Deallocate(addr, 16)`) |
+| `CreateAddrUnix` result | 110 bytes | **Caller** (`Deallocate(addr, 110)`) |
+| `ParseIPAddress` result | 32 bytes (4×8) | **Caller** (`Deallocate(parts, 32)`) |
+| `RecvMsg` result | Variable | **Caller** (`Deallocate` with matching size, or `Arena_Reset()`) |
 | `SetRecvTimeout` timeval | 16 bytes | Internal (freed before return) |
 | `SendMsg` header | 4 bytes | Internal (freed before return) |
 | `RecvMsg` drain buffer | 4096 bytes | Internal (freed on framing error path) |
@@ -275,95 +307,111 @@ Socket fds themselves are kernel resources. `Socket.Close` releases them.
 ## EXAMPLE: IPv4 TCP echo client
 
 ```ailang
+LibraryImport.Arena
 LibraryImport.Socket
-LibraryImport.StringUtils
 
-sock = Socket.Create(SocketConstants.AF_INET, SocketConstants.SOCK_STREAM)
-IfCondition LessThan(sock, 0) ThenBlock: {
-    StringUtils.PrintString "[Socket] Create failed\n"
-    ReturnValue(1)
+SubRoutine.Main {
+    Arena_Init()
+
+    sock = Socket.Create(SocketConstants.AF_INET, SocketConstants.SOCK_STREAM)
+    IfCondition LessThan(sock, 0) ThenBlock: {
+        PrintMessage("[Socket] Create failed\n")
+        Exit(1)
+    }
+
+    addr = Socket.CreateAddr("127.0.0.1", 8080)
+    rc = Socket.Connect(sock, addr)
+    Deallocate(addr, 16)
+    IfCondition LessThan(rc, 0) ThenBlock: {
+        PrintMessage("[Socket] Connect failed\n")
+        Socket.Close(sock)
+        Exit(1)
+    }
+
+    // Send
+    msg = "Hello, server!"
+    Socket.Send(sock, msg, StringLength(msg))
+
+    // Receive
+    buf = Allocate(4096)
+    n = Socket.Recv(sock, buf, 4095)
+    IfCondition GreaterThan(n, 0) ThenBlock: {
+        WRMEM_8(buf, n, 0)  // null-terminate
+        PrintMessage(buf)
+    }
+    Deallocate(buf, 4096)
+    Socket.Close(sock)
 }
 
-addr = Socket.CreateAddr("127.0.0.1", 8080)
-rc = Socket.Connect(sock, addr)
-Deallocate addr, 16
-IfCondition LessThan(rc, 0) ThenBlock: {
-    StringUtils.PrintString "[Socket] Connect failed\n"
-    Socket.Close sock
-    ReturnValue(1)
-}
-
-# Send
-msg = "Hello, server!"
-Socket.Send sock msg (StringUtils.StringLength msg)
-
-# Receive
-buf = Allocate(4096)
-n = Socket.Recv sock buf 4095
-IfCondition GreaterThan(n, 0) ThenBlock: {
-    SetByte buf n 0  # null-terminate
-    StringUtils.PrintString buf
-}
-Deallocate buf, 4096
-Socket.Close sock
+RunTask(Main)
 ```
 
 ## EXAMPLE: Unix domain IPC server (abstract namespace)
 
 ```ailang
+LibraryImport.Arena
 LibraryImport.Socket
-LibraryImport.StringUtils
 
-sock = Socket.Create(1, SocketConstants.SOCK_STREAM)  # AF_UNIX=1
-IfCondition LessThan(sock, 0) ThenBlock: {
-    StringUtils.PrintString "[Socket] Create failed\n"
-    ReturnValue(1)
-}
+SubRoutine.Main {
+    Arena_Init()
 
-# Abstract socket (no filesystem inode)
-Socket.BindUnix sock "@myapp_ipc"
-Socket.Listen sock 128
+    sock = Socket.Create(1, SocketConstants.SOCK_STREAM)  // AF_UNIX = 1
+    IfCondition LessThan(sock, 0) ThenBlock: {
+        PrintMessage("[Socket] Create failed\n")
+        Exit(1)
+    }
 
-WhileLoop 1 {
-    client = Socket.Accept(sock)
-    IfCondition GreaterEqual(client, 0) ThenBlock: {
-        msg = Socket.RecvMsg(client)
-        IfCondition GreaterThan(msg, 0) ThenBlock: {
-            StringUtils.PrintString msg
-            Socket.SendMsg client "{\"status\":\"ok\"}"
-            Deallocate msg, 0
+    // Abstract socket (no filesystem inode)
+    Socket.BindUnix(sock, "@myapp_ipc")
+    Socket.Listen(sock, 128)
+
+    WhileLoop 1 {
+        client = Socket.Accept(sock)
+        IfCondition GreaterEqual(client, 0) ThenBlock: {
+            msg = Socket.RecvMsg(client)
+            IfCondition GreaterThan(msg, 0) ThenBlock: {
+                PrintMessage(msg)
+                Socket.SendMsg(client, "{\"status\":\"ok\"}")
+            }
+            Socket.Close(client)
         }
-        Socket.Close client
     }
 }
+
+RunTask(Main)
 ```
 
 ## EXAMPLE: Length-prefixed message exchange (client)
 
 ```ailang
+LibraryImport.Arena
 LibraryImport.Socket
 LibraryImport.JSON
-LibraryImport.StringUtils
 
-sock = Socket.Create(1, SocketConstants.SOCK_STREAM)
-Socket.ConnectUnix sock "@myapp_ipc"
+SubRoutine.Main {
+    Arena_Init()
 
-# Build JSON request
-JSON.NewObject → req
-JSON.SetString req "method" "echo"
-JSON.SetString req "payload" "hello"
-req_str = JSON.Serialize(req)
-Socket.SendMsg sock req_str
+    sock = Socket.Create(1, SocketConstants.SOCK_STREAM)
+    Socket.ConnectUnix(sock, "@myapp_ipc")
 
-# Read JSON response
-resp_str = Socket.RecvMsg(sock)
-IfCondition GreaterThan(resp_str, 0) ThenBlock: {
-    StringUtils.PrintString resp_str
-    Deallocate resp_str, 0
+    // Build JSON request
+    req = JSON.NewObject()
+    JSON.SetString(req, "method", "echo")
+    JSON.SetString(req, "payload", "hello")
+    req_str = JSON.Serialize(req)
+    Socket.SendMsg(sock, req_str)
+
+    // Read JSON response
+    resp_str = Socket.RecvMsg(sock)
+    IfCondition GreaterThan(resp_str, 0) ThenBlock: {
+        PrintMessage(resp_str)
+        PrintMessage("\n")
+    }
+    JSON.Free(req)
+    Socket.Close(sock)
 }
-Deallocate req_str, 0
-JSON.Free req
-Socket.Close sock
+
+RunTask(Main)
 ```
 
 ---

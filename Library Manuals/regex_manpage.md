@@ -162,9 +162,9 @@ Returns `0` (DFA not available) if the pattern contains `^` or `$`
 assertions — positional semantics cannot be DFA'd without per-position
 specialization. Caller falls back to `Regex_Search`.
 
-Only useful for single-pattern grep. Multi-pattern use cannot share
-a single DFA buffer. Call once after `Regex_Compile`; the DFA state
-persists for the lifetime of the handle.
+Only useful for single-pattern grep. Because `FixedPool.DFA` is a single
+global buffer, calling `Regex_DFAInit` on a second pattern overwrites the
+previous DFA state.
 
 ---
 
@@ -178,7 +178,7 @@ Function.Regex_DFASearch
 ```
 
 Unanchored search via the lazy DFA. Per-byte cost is one table lookup
-(address arithmetic + `Dereference`). On DFA state overflow (more than
+(address arithmetic + `RDMEM_8` / `RDMEM_64`). On DFA state overflow (more than
 `DFA.cap` = 1024 distinct NFA state sets encountered) returns `-1` —
 caller should fall back to `Regex_Search` for the remainder of the
 input.
