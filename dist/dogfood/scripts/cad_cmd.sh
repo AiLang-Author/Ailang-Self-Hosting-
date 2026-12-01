@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dogfood kit: send IPC command (same protocol as monorepo).
 set -euo pipefail
-STATE="${CAD_APP_STATE:-/tmp/cad_app_dogfood}"
+STATE="${CAD_APP_STATE:-/tmp/cad_app}"
 WAIT=0
 PATH_ARG=""
 ARGS=()

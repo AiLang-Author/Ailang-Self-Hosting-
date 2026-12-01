@@ -1,93 +1,61 @@
-# AILang CAD dogfood kit (design feedback)
+# AILang CAD — test drive
 
-**This is not a product release.** It is an early, internal-style CAD shell built entirely on the AILang stack so we can get design feedback from people who care about real CAD UX.
+Early CAD shell for design feedback. Linux x86_64. This is the same program as `./CAD/scripts/run_cad_app.sh` in the repo: a compiled Gtk window and the `cad_app.x` kernel.
 
-## Source of truth
+Not a product release. Expect crashes and unfinished tools. Do not use it for production parts.
 
-**GitHub (clone / issues / PRs):**  
-https://github.com/AiLang-Author/Ailang-Self-Hosting-
+## Install (Ubuntu, Debian, Pop!_OS, and other Linux)
 
-License: **SCSL v1.0** (see `LICENSE` in the package and repo root). Personal/academic use free; commercial use needs a license. Forking/redistribution of the full codebase is restricted — please send design notes and patches upstream.
-
-Contact: smc.collins1977@gmail.com
-
-## Install (recommended)
-
-One script installs **system packages** (X11 libs, build tools, python3, git) and verifies the kit:
+From the unzipped folder:
 
 ```bash
-# from the unzipped folder
-chmod +x install.sh bin/* scripts/*.sh
-./install.sh                 # deps + check prebuilts
-./install.sh --run           # deps + launch CAD
-
-# or bootstrap straight from GitHub (full monorepo):
-curl -fsSL https://raw.githubusercontent.com/AiLang-Author/Ailang-Self-Hosting-/master/install_dogfood.sh | bash -s -- --full --run
+bash install.sh
+bash scripts/run_dogfood.sh
 ```
+
+`install.sh` uses sudo. It installs the desktop libraries and PostgreSQL, creates database `cad_db`, and a login role named `bob`. The shipped binary always connects as `bob` on port 5432. Your Linux user name does not have to be bob. The role is trusted only from this machine, and only for `cad_db`.
+
+| System | Packages |
+|--------|----------|
+| Ubuntu / Debian / Pop!_OS | `apt` — `libgtk-3-0` (or `libgtk-3-0t64`), `postgresql` |
+| Fedora | `dnf` — `gtk3`, `postgresql-server` |
+| Arch | `pacman` — `gtk3`, `postgresql` |
+
+You need a graphical session (X11 or XWayland). Wayland-only with no X socket will not open a window.
 
 | Flag | Meaning |
 |------|---------|
-| `--deps-only` | Only apt/dnf/pacman packages |
-| `--full` | Clone monorepo + rebuild `cad_app.x` + hosts |
-| `--fltk` | Also build FLTK menus shell (local or system) |
-| `--run` | Start CAD when install finishes |
-| `--no-sudo` | Skip package manager |
-| `--install-compiler` | Symlink `ailang.x` into `/usr/local/bin` (monorepo) |
+| `--run` | Install, then launch CAD |
+| `--deps-only` | Packages only, no database |
+| `--no-sudo` | Skip package install and database setup |
+| `--full` | Clone the monorepo and rebuild (not needed for this zip) |
 
-## What you can try (Linux + X11 / XWayland)
+## What to try
 
-This kit includes a **prebuilt Linux x86_64** CAD kernel + X11 presenters so you can poke at viewport UX without building the whole monorepo first.
+Orbit with the left button, zoom with the wheel, sketch with a click. Right button cancels. The tool bars come from the Gtk window.
 
-```bash
-# after ./install.sh
-export DISPLAY=:0   # or your XWayland display
-./scripts/run_dogfood.sh
-```
-
-**Controls (summary)**
-
-| Area | Action |
-|------|--------|
-| 3D | LMB drag = orbit, scroll = zoom, short click = pick |
-| Sketch | LMB place, hold ~1s + drag = pan, RMB = cancel |
-| Pad height | Feature → Pad… (dialog) or `height N` then pad |
-| Mirror | Sketch → Mirror X / Y (or panel MirX / MirY) |
-| Live angle | Line tool: second point shows `ang=` + length on rubber-band |
-
-Agent / script drive:
+A sample sketch is in `samples/`. File → Import DXF, or:
 
 ```bash
-./scripts/cad_cmd.sh tool_line --wait
-./scripts/cad_cmd.sh "click 200 200" --wait
-./scripts/cad_shot.sh /tmp/view.png
+bash scripts/cad_cmd.sh import --path samples/diamond.dxf --wait
+bash scripts/cad_shot.sh /tmp/view.png
 ```
 
-## What we want feedback on
+## Feedback
 
-Please tell us (Telegram thread or GitHub issue) what felt **wrong, slow, or free-form-CAD-like** vs FreeCAD/SolidWorks:
+What felt wrong, slow, or unlike the CAD tool you use:
 
-1. **Sketch in 3D** — planes + solids together; is that enough or do you need a pure 2D pad?
-2. **Pad height** — dialog vs always-on spinner vs drag arrow
-3. **Mirror** — whole-sketch only today; do you need selection + custom axis first?
-4. **Live angle** — relative to shared vertex / origin; what else (length lock, polar coord)?
-5. **Menus vs panel** — FLTK menus (if you build FLTK) vs X11 tool panel
-6. **File open/save** — DXF import path + Postgres part list; what would you open first day?
+- Sketching on a face versus starting on a plane
+- Pad, cut, loft, fillet, and where the command should live
+- The browser tree, the timeline, and file open/save
+- Anything that crashed, and what you had just done
 
-## Full repo / rebuild
+Session log after a crash: `/tmp/cad_app/session.log` (previous run is `session.prev.log`).
 
-```bash
-# install deps + clone + build hosts (+ optional FLTK) + run
-./install_dogfood.sh --full --fltk --run
-# or:
-git clone https://github.com/AiLang-Author/Ailang-Self-Hosting-.git
-cd Ailang-Self-Hosting-
-./install_dogfood.sh --full
-./CAD/scripts/run_cad_app.sh
-```
+GitHub: https://github.com/AiLang-Author/Ailang-Self-Hosting-
 
-## Disclaimer
+Contact: smc.collins1977@gmail.com
 
-Expect crashes, ugly pixels, and incomplete feature trees. That is intentional dogfood.  
-**Do not use this for production parts.**
+License: SCSL v1.0 (`LICENSE`). Personal and academic use is free. Commercial use needs a license.
 
 Thanks — Sean / 2 Paws Machine and Engineering

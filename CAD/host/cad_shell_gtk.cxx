@@ -945,7 +945,8 @@ static void on_tree_fdel(GtkMenuItem *, gpointer) {
     if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2) {
         char cmd[40];
         if (kind == 'K' || kind == 'Y' || kind == 'D' || kind == 'H' || kind == 'Q') return;
-        if (kind == 'N') snprintf(cmd, sizeof cmd, "pdel %d", id);
+        if (kind == 'G') snprintf(cmd, sizeof cmd, "rdel %d", id);
+        else if (kind == 'N') snprintf(cmd, sizeof cmd, "pdel %d", id);
         else snprintf(cmd, sizeof cmd, "fdel %d", id);
         write_cmd(cmd);
         return;
@@ -962,7 +963,7 @@ static void popup_tree_menu(GdkEventButton *e) {
         g_signal_connect(eye, "activate", G_CALLBACK(on_tree_eye), NULL);
         gtk_menu_shell_append(GTK_MENU_SHELL(m), eye);
     }
-    if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2 && (kind == 'B' || kind == 'R')) {
+    if (sscanf(G.tree_edit_cmd, "tree %c %d", &kind, &id) == 2 && (kind == 'B' || kind == 'R' || kind == 'W')) {
         GtkWidget *eye = gtk_menu_item_new_with_label("Show / Hide body");
         g_signal_connect(eye, "activate", G_CALLBACK(on_tree_body_eye), NULL);
         gtk_menu_shell_append(GTK_MENU_SHELL(m), eye);
@@ -1002,11 +1003,13 @@ static void dim_label_unit(const char *kind, const char *key,
     *unit = "";
     if (key[0] == 'N') { *lab = "Sides"; *unit = ""; }
     else if (key[0] == 'D') {
-        if (kind[0] == 'C' && kind[1] == 'H') { *lab = "Distance"; *unit = "mm"; }
-        else { *lab = "Diameter"; *unit = "mm"; }
+        if ((kind[0] == 'C' && kind[1] == 'H') || kind[0] == 'A' || kind[0] == 'L') {
+            *lab = "Distance"; *unit = "mm";
+        } else { *lab = "Diameter"; *unit = "mm"; }
     }
     else if (key[0] == 'A' && key[1] == 'X') { *lab = "Axis"; *unit = ""; }
     else if (key[0] == 'A') { *lab = "Angle"; *unit = "deg"; }
+    else if (key[0] == 'R' && key[1] == 'A') { *lab = "Rail"; *unit = ""; }
     else if (key[0] == 'R') { *lab = "Radius"; *unit = "mm"; }
     else if (key[0] == 'S' && key[1] == 'O') { *lab = "Source"; *unit = ""; }
     else if (key[0] == 'S' && key[1] == 'E') { *lab = "Pick"; *unit = ""; }
@@ -1779,6 +1782,11 @@ static gboolean on_button(GtkWidget *, GdkEventButton *e, gpointer) {
         int adx = abs(fx - G.down_fx), ady = abs(fy - G.down_fy);
         G.dragging = 0;
         write_cmd("down 0");
+        if (mode == 0 && tool == 22 && nclick == 3) {
+            char cmd[64];
+            snprintf(cmd, sizeof cmd, "rhover %d %d", fx, fy);
+            write_cmd(cmd);
+        }
         if (mode == 1) {
             /* drag with no pending click = camera (kernel). click = sketch.
                Select tools always deliver the click — a shaky press is not a pan. */
@@ -1882,6 +1890,13 @@ static gboolean on_motion(GtkWidget *, GdkEventMotion *e, gpointer) {
                 G.last_fx = fx;
                 G.last_fy = fy;
             }
+        } else if (mode == 0 && tool == 22 && nclick == 3 && (dx || dy)) {
+            char cmd[80];
+            snprintf(cmd, sizeof cmd, "rdrag %d %d %d %d", dx, dy, G.down_fx, G.down_fy);
+            write_cmd(cmd);
+            G.last_fx = fx;
+            G.last_fy = fy;
+            G.moved = 1;
         } else if (dx || dy) {
             char cmd[64];
             snprintf(cmd, sizeof cmd, "orbit %d %d", dx, dy);
@@ -1915,6 +1930,15 @@ static gboolean on_motion(GtkWidget *, GdkEventMotion *e, gpointer) {
         }
         gtk_widget_queue_draw(G.da);
         return TRUE;
+    }
+    if (mode == 0 && tool == 22 && nclick == 3) {
+        if (abs(fx - G.last_hover_fx) >= 2 || abs(fy - G.last_hover_fy) >= 2) {
+            char cmd[64];
+            snprintf(cmd, sizeof cmd, "rhover %d %d", fx, fy);
+            write_cmd(cmd);
+            G.last_hover_fx = fx;
+            G.last_hover_fy = fy;
+        }
     }
     gtk_widget_queue_draw(G.da);
     return FALSE;
@@ -2718,7 +2742,7 @@ static gboolean on_tree_btn(GtkWidget *w, GdkEventButton *e, gpointer) {
                     if (cmd && icon && icon[0] &&
                         sscanf(cmd, "tree %c %d", &k, &id) == 2 &&
                         (int)e->x < area.x + 24 &&
-                        (k == 'N' || k == 'B' || k == 'R')) {
+                        (k == 'N' || k == 'B' || k == 'R' || k == 'W')) {
                         char out[40];
                         if (k == 'N')
                             snprintf(out, sizeof out, "peye %d", id);
@@ -3040,7 +3064,13 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(so), mk_btn("Pick", "tool_pick"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(so), mk_btn("On Face", "plane_top"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(so), mk_btn("Extrude", "repad"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(so), mk_btn("Sweep", "sweep"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(so), mk_btn("Loft", "loft"), FALSE, FALSE, 0);
+    {
+        static const char *rl[] = {"Line", "Arc", "Spline", NULL};
+        static const char *rc[] = {"rail", "rail a", "rail s", NULL};
+        gtk_box_pack_start(GTK_BOX(so), mk_split("Rail", "rail", rl, rc), FALSE, FALSE, 0);
+    }
     gtk_box_pack_start(GTK_BOX(so), mk_btn("Revolve", "revolve"), FALSE, FALSE, 0);
     {
         static const char *ml[] = {"Fillet", "Chamfer", NULL};

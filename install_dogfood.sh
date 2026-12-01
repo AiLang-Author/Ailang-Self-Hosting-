@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# install_dogfood.sh — full setup for AILang CAD design-feedback dogfood
+# install_dogfood.sh — self-install for the AILang CAD test-drive kit
 #
 # What it does:
-#   1) Detects distro and installs system packages (X11, build tools, python3, git)
-#   2) Clones the monorepo if needed (or uses current tree / Telegram kit)
-#   3) Builds X11 host + panel (and optional FLTK shell)
-#   4) Optionally installs ailang.x symlink (full monorepo only)
-#   5) Optionally launches the CAD app
+#   1) Detects Ubuntu/Debian/Pop, Fedora, or Arch and installs packages
+#   2) Installs PostgreSQL, creates database cad_db and login role bob
+#      (the shipped binary always connects as bob on port 5432)
+#   3) Uses the prebuilt Gtk shell in a zip kit, or builds hosts in a git checkout
+#   4) Optionally launches CAD (same program as ./CAD/scripts/run_cad_app.sh)
 #
 # Usage:
-#   ./install_dogfood.sh                 # deps + build hosts (in repo or kit)
-#   ./install_dogfood.sh --full          # deps + clone if needed + rebuild cad_app + hosts
-#   ./install_dogfood.sh --fltk          # also build local FLTK + shell
-#   ./install_dogfood.sh --run           # launch CAD when done
+#   bash install.sh                      # packages + database (zip kit)
+#   bash install.sh --run                # that, then launch CAD
+#   ./install_dogfood.sh --full          # clone if needed + rebuild cad_app
 #   ./install_dogfood.sh --deps-only     # only apt/dnf/pacman packages
-#   ./install_dogfood.sh --no-sudo       # skip package manager (assume deps present)
+#   ./install_dogfood.sh --no-sudo       # skip package manager and database setup
 #   curl -fsSL .../install_dogfood.sh | bash -s -- --full --run
 #
 # GitHub: https://github.com/AiLang-Author/Ailang-Self-Hosting-
@@ -59,7 +58,7 @@ done
 # ---------- locate context: dogfood kit vs monorepo vs empty ----------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 is_dogfood_kit() {
-  [[ -x "$1/bin/cad_app.x" && -x "$1/bin/cad_host_x11" && -f "$1/scripts/run_dogfood.sh" ]]
+  [[ -x "$1/bin/cad_app.x" && -x "$1/bin/cad_shell_gtk" && -f "$1/scripts/run_dogfood.sh" ]]
 }
 is_monorepo() {
   [[ -f "$1/CAD/cad_app.ailang" && -f "$1/CAD/scripts/run_cad_app.sh" ]]
@@ -101,57 +100,59 @@ install_packages() {
     return 0
   fi
 
-  local pkgs_common=()
-  # Runtime for X11 presenters + tools
-  # Build for hosts; optional rebuild of cad_app needs nothing extra (static ailang.x)
+  # Runtime: Gtk3 chrome + PostgreSQL. The kernel binary is static.
+  # Build tools only when we have to compile hosts (git checkout or --full).
+  local want_build=0
+  if [[ "$MODE" != "kit" || "$WANT_FULL" -eq 1 || "$WANT_FLTK" -eq 1 ]]; then
+    want_build=1
+  fi
   if have apt-get; then
     log "Installing packages (Debian/Ubuntu/Pop)"
     need_sudo_cmd apt-get update -y
-    need_sudo_cmd apt-get install -y --no-install-recommends \
-      build-essential \
-      gcc g++ make \
-      libx11-dev \
-      x11-utils \
-      x11-xserver-utils \
-      python3 \
-      git curl ca-certificates \
-      zip unzip \
-      pkg-config
-    # optional: system FLTK if user asked --fltk and we prefer system
+    local gtk_pkg="libgtk-3-0"
+    if apt-cache show libgtk-3-0t64 >/dev/null 2>&1; then
+      gtk_pkg="libgtk-3-0t64"
+    fi
+    local pkgs=(
+      "$gtk_pkg"
+      postgresql
+      postgresql-client
+      x11-utils
+      x11-xserver-utils
+      python3
+      ca-certificates
+    )
+    if [[ "$want_build" -eq 1 ]]; then
+      pkgs+=(build-essential gcc g++ make libx11-dev git curl zip unzip pkg-config)
+    fi
+    need_sudo_cmd apt-get install -y --no-install-recommends "${pkgs[@]}"
     if [[ "$WANT_FLTK" -eq 1 ]]; then
       need_sudo_cmd apt-get install -y --no-install-recommends libfltk1.3-dev || true
     fi
   elif have dnf; then
     log "Installing packages (Fedora/RHEL)"
-    need_sudo_cmd dnf install -y \
-      gcc gcc-c++ make \
-      libX11-devel \
-      xorg-x11-utils \
-      python3 \
-      git curl ca-certificates \
-      zip unzip \
-      pkgconf-pkg-config
+    local pkgs=(gtk3 postgresql-server postgresql python3 ca-certificates)
+    if [[ "$want_build" -eq 1 ]]; then
+      pkgs+=(gcc gcc-c++ make libX11-devel xorg-x11-utils git curl zip unzip pkgconf-pkg-config)
+    fi
+    need_sudo_cmd dnf install -y "${pkgs[@]}"
     if [[ "$WANT_FLTK" -eq 1 ]]; then
       need_sudo_cmd dnf install -y fltk-devel || true
     fi
   elif have pacman; then
     log "Installing packages (Arch)"
-    need_sudo_cmd pacman -Sy --noconfirm --needed \
-      base-devel \
-      libx11 \
-      xorg-xdpyinfo \
-      python \
-      git curl ca-certificates \
-      zip unzip \
-      pkgconf
+    local pkgs=(gtk3 postgresql python ca-certificates)
+    if [[ "$want_build" -eq 1 ]]; then
+      pkgs+=(base-devel libx11 xorg-xdpyinfo git curl zip unzip pkgconf)
+    fi
+    need_sudo_cmd pacman -Sy --noconfirm --needed "${pkgs[@]}"
     if [[ "$WANT_FLTK" -eq 1 ]]; then
       need_sudo_cmd pacman -Sy --noconfirm --needed fltk || true
     fi
   else
     info "No apt/dnf/pacman found — install manually:"
-    info "  build-essential / gcc / g++ / make"
-    info "  libX11 development headers"
-    info "  python3, git, curl, zip"
+    info "  libgtk-3, PostgreSQL server and client, python3"
+    info "  then re-run this script so it can create database cad_db"
   fi
 }
 
@@ -187,6 +188,12 @@ check_runtime() {
   fi
   # libX11 presence
   if have ldconfig; then
+    if ldconfig -p 2>/dev/null | grep -q 'libgtk-3.so'; then
+      info "libgtk-3 found"
+    else
+      info "WARNING: libgtk-3.so not found — the CAD window needs the Gtk3 library"
+      ok=0
+    fi
     if ldconfig -p 2>/dev/null | grep -q 'libX11.so'; then
       info "libX11 found"
     else
@@ -195,6 +202,125 @@ check_runtime() {
     fi
   fi
   return 0
+}
+
+# The shipped kernel connects as role bob, database cad_db, port 5432,
+# empty password, Unix socket then 127.0.0.1. Peer auth would require the
+# Linux user to be named bob, so localhost trust is limited to that role
+# and that database.
+as_postgres() {
+  if [[ $EUID -eq 0 ]]; then
+    su -s /bin/bash postgres -c "$1"
+  elif have sudo; then
+    sudo -u postgres bash -c "$1"
+  else
+    die "need root or sudo to set up PostgreSQL (or re-run with --no-sudo)"
+  fi
+}
+
+setup_cad_db() {
+  if [[ "$NO_SUDO" -eq 1 ]]; then
+    log "Skipping PostgreSQL setup (--no-sudo)"
+    info "CAD connects as role bob to database cad_db on port 5432."
+    return 0
+  fi
+  if ! have psql; then
+    die "psql is not installed, so database cad_db was not created"
+  fi
+
+  log "Starting PostgreSQL"
+  if have systemctl; then
+    if have postgresql-setup && [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
+      need_sudo_cmd postgresql-setup --initdb || true
+    fi
+    if [[ -d /usr/lib/postgresql ]] && [[ ! -d /var/lib/postgres/data ]] \
+       && [[ ! -d /var/lib/pgsql/data ]]; then
+      : # Debian clusters live under /var/lib/postgresql
+    fi
+    if [[ -d /var/lib/postgres ]] && [[ ! -f /var/lib/postgres/data/PG_VERSION ]]; then
+      need_sudo_cmd su -s /bin/bash postgres -c 'initdb -D /var/lib/postgres/data' || true
+    fi
+    need_sudo_cmd systemctl enable --now postgresql || true
+  fi
+
+  local i ready=0
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if as_postgres 'pg_isready -q'; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  [[ "$ready" -eq 1 ]] || die "PostgreSQL did not become ready. On Ubuntu: sudo systemctl status postgresql"
+
+  local port
+  port="$(as_postgres "psql -d postgres -tAc 'SHOW port'" | tr -d '[:space:]')"
+  [[ "$port" == "5432" ]] || die "PostgreSQL is listening on port ${port:-?}. This CAD build connects to 5432."
+
+  log "Creating role bob and database cad_db"
+  local role_sql
+  role_sql="$(mktemp)"
+  chmod 644 "$role_sql"
+  cat > "$role_sql" <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bob') THEN
+    CREATE ROLE bob LOGIN;
+  ELSE
+    ALTER ROLE bob LOGIN;
+  END IF;
+END
+$$;
+SQL
+  as_postgres "psql -d postgres -v ON_ERROR_STOP=1 -f '$role_sql'"
+  rm -f "$role_sql"
+  if ! as_postgres "psql -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='cad_db'\"" | grep -q 1; then
+    as_postgres "createdb -O bob cad_db"
+  fi
+  as_postgres "psql -d cad_db -v ON_ERROR_STOP=1 -c 'GRANT ALL ON SCHEMA public TO bob;'"
+  as_postgres "psql -d cad_db -v ON_ERROR_STOP=1 -c 'ALTER SCHEMA public OWNER TO bob;'"
+
+  local hba
+  hba="$(as_postgres "psql -d postgres -tAc 'SHOW hba_file'" | tr -d '[:space:]')"
+  [[ -n "$hba" ]] || die "could not read PostgreSQL hba_file"
+  if as_postgres "grep -q ailang-cad-dogfood '$hba'"; then
+    info "pg_hba already allows local role bob on cad_db"
+  else
+    local tmp
+    tmp="$(mktemp)"
+    chmod 644 "$tmp"
+    cat > "$tmp" <<'EOF'
+# ailang-cad-dogfood (this machine only, database cad_db, role bob)
+local   cad_db          bob                                     trust
+host    cad_db          bob             127.0.0.1/32            trust
+host    cad_db          bob             ::1/128                 trust
+
+EOF
+    need_sudo_cmd sh -c "cat '$tmp' '$hba' > '$hba.ailang' && cat '$hba.ailang' > '$hba' && rm -f '$hba.ailang'"
+    rm -f "$tmp"
+    as_postgres "psql -d postgres -c 'SELECT pg_reload_conf();'" >/dev/null
+    info "pg_hba: trust role bob on database cad_db from localhost"
+  fi
+
+  local schema="" catalog=""
+  if [[ -f "$ROOT/sql/cad_schema.sql" ]]; then
+    schema="$ROOT/sql/cad_schema.sql"
+    catalog="$ROOT/sql/cad_ui_catalog.sql"
+  elif [[ -f "$ROOT/CAD/sql/cad_schema.sql" ]]; then
+    schema="$ROOT/CAD/sql/cad_schema.sql"
+    catalog="$ROOT/CAD/sql/cad_ui_catalog.sql"
+  fi
+  if [[ -n "$schema" ]]; then
+    psql -U bob -d cad_db -v ON_ERROR_STOP=1 -f "$schema"
+    if [[ -f "$catalog" ]]; then
+      psql -U bob -d cad_db -v ON_ERROR_STOP=1 -f "$catalog"
+    fi
+    info "cad_db schema is loaded"
+  else
+    info "No SQL files next to the installer. The app creates its own tables on first launch."
+  fi
+  psql -U bob -d cad_db -c 'SELECT 1' >/dev/null
+  info "role bob can open database cad_db"
 }
 
 # ---------- clone monorepo if needed ----------
@@ -265,8 +391,7 @@ build_hosts() {
   if [[ "$MODE" == "kit" ]]; then
     log "Dogfood kit: verifying prebuilt binaries"
     [[ -x "$ROOT/bin/cad_app.x" ]] || die "missing bin/cad_app.x"
-    [[ -x "$ROOT/bin/cad_host_x11" ]] || die "missing bin/cad_host_x11"
-    [[ -x "$ROOT/bin/cad_panel_x11" ]] || die "missing bin/cad_panel_x11"
+    [[ -x "$ROOT/bin/cad_shell_gtk" ]] || die "missing bin/cad_shell_gtk"
     chmod +x "$ROOT/bin/"* "$ROOT/scripts/"*.sh 2>/dev/null || true
     return 0
   fi
@@ -344,6 +469,7 @@ install_packages
 ensure_repo
 cd "$ROOT"
 check_runtime
+setup_cad_db
 build_hosts
 install_compiler_links
 
@@ -351,7 +477,7 @@ log "Install complete"
 info "Root:  $ROOT"
 info "Mode:  $MODE"
 if [[ "$MODE" == "kit" ]]; then
-  info "Run:   $ROOT/scripts/run_dogfood.sh"
+  info "Run:   bash $ROOT/scripts/run_dogfood.sh"
 else
   info "Run:   $ROOT/CAD/scripts/run_cad_app.sh"
   info "Agent: $ROOT/CAD/scripts/cad_cmd.sh tool_line --wait"
