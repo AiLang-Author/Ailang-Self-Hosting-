@@ -53,20 +53,21 @@ expressions being bad 0 does not change it.
 | JSON fuzzer | crashed on 6 of 15 seeds | no crashes; about 80–95 mismatches per seed |
 | Joins, WAL, other fuzzers | — | all pass |
 
-Last locks, both allocators, `GAP1_OK`: a collation mismatch stops the
-prefix (`G1.IxColl`, 2026-12-04). `/tmp/sql_gap1_coll.x` 2126479 bytes,
-`AILANG_LINSCAN=0` `/tmp/sql_gap1_coll0.x` 2175631 bytes. These include the
-earlier locks, including partial and expression indexes,
-`IS NOT NULL` / two-column `IS` / `IS (select …)`, value-list `IN` /
-same-column `OR`, `UPDATE` / `DELETE` `SEARCH`, and the cursor walk. The
-jsonz sample used `/tmp/sql_file_run.x` (1672153 bytes). `AILANG_LINSCAN=0`
-`sql_file_run` was not rebuilt.
+Last locks, both allocators, `GAP1_OK`: a backward index scan lets `DESC`
+skip the sort (`G1.IxDesc`, 2026-12-04). `/tmp/sql_gap1_desc.x` 2147171
+bytes, `AILANG_LINSCAN=0` `/tmp/sql_gap1_desc0.x` 2196323 bytes. The
+collation prefix is `c8f8132e`. These include the earlier locks, including
+partial and expression indexes, `IS NOT NULL` / two-column `IS` /
+`IS (select …)`, value-list `IN` / same-column `OR`, `UPDATE` / `DELETE`
+`SEARCH`, and the cursor walk. The jsonz sample used `/tmp/sql_file_run.x`
+(1672153 bytes). `AILANG_LINSCAN=0` `sql_file_run` was not rebuilt.
 
 ## Next
 
-Backward index scan, so `DESC` can skip the sort. A `DESC` range stays
-`SCAN`. Equality on a `DESC` lead may still hash. Then the open boxes
-below, in layer order. A later layer can start when its inputs exist.
+A longer composite index used for a shorter `ORDER BY`. Sqlite's covering
+choice and `USE TEMP B-TREE FOR LAST TERM OF ORDER BY` are not matched.
+Then the open boxes below, in layer order. A later layer can start when
+its inputs exist.
 
 ## Open
 
@@ -78,8 +79,8 @@ below, in layer order. A later layer can start when its inputs exist.
 - [x] Value-list `IN` and a same-column `OR` of equalities and value-list `IN`s (2026-12-04, `GAP1_OK`, `G1.IxIn`). The plan is one `SEARCH` with the same equality text, including `(a = 1 or a = 2) and b = 2`. `rowid IN` and an integer primary key column use `INTEGER PRIMARY KEY (rowid=?)`. Empty `IN`, `NOT IN`, `IN` of a column, `IN (select …)`, `IN tablename`, `+a`, a mixed-column `OR`, a range inside `OR`, and `a = 1 or a = 2 and b = 2` stay `SCAN`. `a > (select 1)` stays `SCAN`. `a = (select 1)` on `rng` is the one `SEARCH` line the numeric probe already produced, with no `SCALAR SUBQUERY` row. No `MULTI-INDEX OR`.
 - [x] `IS NOT NULL`, two-column `IS`, and `IS (select …)` (2026-12-04, `GAP1_OK`, `G1.IxIs`). A covering `IS NOT NULL`, an `ORDER BY` of that column, and `UPDATE` / `DELETE` search `(col>?)`. A non-covering select with no such `ORDER BY` stays `SCAN`. `NOT (col IS NULL)` is the same shape. `col IS expr` and `expr IS col`, including `IS (select …)`, are one `SEARCH` line `(col=?)`. A NULL probe visits the NULL rows and still prints that line. An integer primary key prints `INTEGER PRIMARY KEY (rowid=?)`. `WITHOUT ROWID` prints `PRIMARY KEY`. `star=1` DML prints `USING INDEX`, where sqlite printed `COVERING`. Two-column `IS` / `IS NOT` stay `SCAN` and keep the NULL-safe truth table. `IS NOT` of a value, `IS NOT (select …)`, `+col`, an `OR` of `IS`, an unproved partial, a `DESC` index, a text column `IS (select …)`, and `IS NULL` explains stay `SCAN`. No `SCALAR SUBQUERY` row.
 - [x] Partial indexes and expression indexes in the planner (2026-12-04, `GAP1_OK`, `G1.IxPart`). A partial is used only when every AND-term of its WHERE is implied: identical trees, either side of an index OR, or `IS NOT NULL` via a not-null proof. `a = 5` does not imply `a > 0`, and `a > 1` does not imply `a > 0`. `NOT a IS NULL` does not prove `a IS NOT NULL`. A proved partial with a leading constraint prints `SEARCH` and that constraint. A proved partial with no key constraint prints `SCAN t USING INDEX name` with no parentheses, in index order, NULLs first. The later usable non-DESC partial wins. An expression key prints the literal `<expr>`, then `=?` or `>?` / `<?`. Operand order matters (`1+a` does not match `a+1`). Function names are case-insensitive. Expression indexes stayed non-covering. A leading DESC expression and a non-default expression collation are not offered. `star=1` DML prints `USING INDEX` when the index is not covering. The planner does not read `sqlite_stat1`.
-- [x] A collation mismatch stops the prefix. Plan the matching prefix (2026-12-04, `GAP1_OK`, `G1.IxColl`). Comparison collation is the explicit `COLLATE` on the left, else the explicit `COLLATE` on the right, else the column's collation. A column's own collation is not an explicit `COLLATE`. The seek path uses that explicit pair only, because name lookup has no scope while a seek is chosen. `c = 'a'` does not use an index on `c COLLATE NOCASE`. `c = 'a' COLLATE NOCASE` does, and so does a column declared `COLLATE NOCASE` whose index inherits it. An explicit `BINARY` on a `NOCASE` column scans. Two indexes that differ only by collation: the matching one is chosen. A range searches only when every bound's collation matches the index term. A mixed `BETWEEN` scans. `c COLLATE NOCASE BETWEEN 'a' AND 'b'` searches `(c>? AND c<?)` in index order. A same-column `OR` of two `NOCASE` equalities on a `BINARY` column stays `SCAN`, with no `MULTI-INDEX OR` text, and the filter still returns every match. `IS NOT NULL` searches only when the index term collation equals the column collation and no range on that column uses a different collation. `ORDER BY c COLLATE …` still sorts. A leading `DESC` index, a partial whose WHERE is not proved, an expression key with a non-default collation, and `LIKE` prefix bounds stay out. `star=1` DML prints `USING INDEX`. Composite equality visit order stays rowid order.
-- [ ] Backward index scan, so `DESC` can skip the sort.
+- [x] A collation mismatch stops the prefix. Plan the matching prefix (2026-12-04, `GAP1_OK`, `G1.IxColl`). Comparison collation is the explicit `COLLATE` on the left, else the explicit `COLLATE` on the right, else the column's collation. A column's own collation is not an explicit `COLLATE`. The seek path uses that explicit pair only, because name lookup has no scope while a seek is chosen. `c = 'a'` does not use an index on `c COLLATE NOCASE`. `c = 'a' COLLATE NOCASE` does, and so does a column declared `COLLATE NOCASE` whose index inherits it. An explicit `BINARY` on a `NOCASE` column scans. Two indexes that differ only by collation: the matching one is chosen. A range searches only when every bound's collation matches the index term. A mixed `BETWEEN` scans. `c COLLATE NOCASE BETWEEN 'a' AND 'b'` searches `(c>? AND c<?)` in index order. A same-column `OR` of two `NOCASE` equalities on a `BINARY` column stays `SCAN`, with no `MULTI-INDEX OR` text, and the filter still returns every match. `IS NOT NULL` searches only when the index term collation equals the column collation and no range on that column uses a different collation. `ORDER BY c COLLATE …` still sorts. A partial whose WHERE is not proved, an expression key with a non-default collation, and `LIKE` prefix bounds stay out. The backward scan is the next item. `star=1` DML prints `USING INDEX`. Composite equality visit order stays rowid order.
+- [x] Backward index scan, so `DESC` can skip the sort (2026-12-04, `GAP1_OK`, `G1.IxDesc`). An ascending one-column index walked for `ORDER BY col DESC` is a full reverse: ties flip and NULLs are last, and the plan names the first such index. A `DESC` index keeps rowid order inside each key and puts NULLs last; `ORDER BY` ASC on that index reverses that list. Equality does not reverse. An integer primary key and a WITHOUT ROWID leading key reverse the scan and stay a plain `SCAN`. A range on a `DESC` lead stays `SEARCH` and the visit order matches it. `NULLS`, `COLLATE`, an output alias, a second column, two predicates, and `IS NOT NULL` stay a sort. No `USE TEMP B-TREE FOR LAST TERM`.
 - [ ] A longer composite index used for a shorter `ORDER BY`. Sqlite's covering choice and `USE TEMP B-TREE FOR LAST TERM OF ORDER BY` are not matched.
 - [ ] `LIKE` and `GLOB` prefix bounds. Skip-scan. The planner reads `sqlite_stat1`.
 - [ ] Joins that stay `SCAN`: `RIGHT`, `FULL`, inner, comma, a composite-only index, WITHOUT ROWID, an integer primary key on the right, a join nested on the right. Join order that uses indexes. `USE TEMP B-TREE FOR GROUP BY` and `FOR DISTINCT`.
