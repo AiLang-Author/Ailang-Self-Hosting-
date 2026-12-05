@@ -38,10 +38,10 @@ all: gtk
 
 gtk: cad_shell_gtk
 
-cad_shell_gtk: cad_shell_gtk.cxx tree_eye.h
+cad_shell_gtk: cad_shell_gtk.cxx
 	@test -f $(GTKH)/usr/include/gtk-3.0/gtk/gtk.h || \
 	  (echo "GTK headers missing at $(GTKH). Extract libgtk-3-dev there." >&2; exit 1)
-	g++ -O2 -std=c++17 -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
+	g++ -O2 -std=c++17 -Wall -Wextra -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
 
 x11: cad_host_x11 cad_panel_x11
 

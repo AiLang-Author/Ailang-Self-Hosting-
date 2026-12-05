@@ -119,9 +119,17 @@ if [[ -f "$STATE/session.log" ]]; then
   mv -f "$STATE/session.log" "$STATE/session.prev.log"
 fi
 echo "run_cad_app: session log $STATE/session.log  (previous → session.prev.log)"
+# One host. A second window races cmd.txt with this one.
+if pgrep -x cad_shell_gtk >/dev/null 2>&1 || pgrep -x cad_app.x >/dev/null 2>&1; then
+  echo "ERROR: cad_shell_gtk or cad_app.x is already running. Close it first." >&2
+  exit 1
+fi
+
 # wipe IPC state so startup never shows previous session frame/solid/status
 rm -f "$STATE"/cmd.txt "$STATE"/frame.raw "$STATE"/meta.bin \
       "$STATE"/gen.txt "$STATE"/status.txt "$STATE"/tool.txt \
+      "$STATE"/notice.txt "$STATE"/hist.txt "$STATE"/tree.txt \
+      "$STATE"/dimhud.txt "$STATE"/cmds.txt \
       "$STATE"/parts.txt "$STATE"/sel.txt "$STATE"/hud.txt \
       "$STATE"/path.txt "$STATE"/shot.bmp "$STATE"/viewport.png \
       "$STATE"/tools.json
@@ -158,6 +166,8 @@ cleanup() {
   echo "run_cad_app: shutting down (clear state + hosts)"
   rm -f "$STATE"/cmd.txt "$STATE"/frame.raw "$STATE"/meta.bin \
         "$STATE"/gen.txt "$STATE"/status.txt "$STATE"/tool.txt \
+        "$STATE"/notice.txt "$STATE"/hist.txt "$STATE"/tree.txt \
+        "$STATE"/dimhud.txt "$STATE"/cmds.txt \
         "$STATE"/parts.txt "$STATE"/sel.txt "$STATE"/hud.txt \
         "$STATE"/path.txt 2>/dev/null || true
   # leave session.log / session.prev.log — cat after a crash instead of pasting
@@ -187,7 +197,7 @@ fi
 
 echo "run_cad_app: starting model loop: $APP_BIN --nohost $*"
 echo "  VIEWPORT: LMB orbit | scroll zoom | sketch click | RMB cancel"
-echo "  CHROME: Gtk from CAD_UI tools.json (cmd: tools to refresh)"
+echo "  CHROME: Gtk shell, icons in CAD/host/icons"
 echo "  Agent:  ./CAD/scripts/cad_cmd.sh <cmd> --wait"
 echo "          ./CAD/scripts/cad_shot.sh [out.png]"
 "$APP_BIN" --nohost "$@"
