@@ -17,11 +17,12 @@ Binaries are gitignored (`*.x`). Sources live on git tags/commits.
 | `ailang-2026-11-19-1657-bf312820.x` | Host retired 2026-11-19 16:57 by the 0c1b8828 promotion (6ced82fa). Same bytes as `ailang-2026-11-18-wide-mul.x`: 7,891,300 bytes, sha256 `596b108af36662a108279401e65c92f176cec8948f2bb8b151513013a9554872`. Miscompiles a value held in rcx across the rcx-pair Subtract scratch (escbench ScanA). |
 | `ailang-2026-11-19-0c1b8828.x` | Copy of the 0c1b8828 host when it was promoted. 6,503,295 bytes, sha256 `81c9077b6467176bb2e0ede107986ef8f789a8f2d51a8ffac1f2a32f2f54331f`. |
 | `ailang-2026-11-21-0051-0c1b8828.x` | Host retired 2026-11-21 00:51 by the 0532729d promotion. Same bytes as `ailang-2026-11-19-0c1b8828.x`. Deprecated for two miscompiles. (1) A constant-count shift of a computed value loaded the count into rcx while the linear scan kept a live value there, giving wrong results with no error. (2) A 16- or 32-bit load or store through a hoisted loop pointer fails to compile ("Variable not found"). |
-| `ailang-2026-11-21-0532729d.x` | Copy of the 0532729d host (byte-loop codegen, both fixes above), promoted 2026-11-21. Self-host fixed point, 6,450,365 bytes, sha256 `6e4f069f809f9b2bb3491bf0fb5d9f55f479417574874d60d947db9115b66daa`. |
+| `ailang-2026-11-21-0532729d.x` | Copy of the 0532729d host (byte-loop codegen, both fixes above), promoted 2026-11-21. Self-host fixed point, 6,450,365 bytes, sha256 `6e4f069f809f9b2bb3491bf0fb5d9f55f479417574874d60d947db9115b66daa`. Host retired 2026-12-09 by the 391bc2bd promotion. A field loaded from a hoisted pointer and compared after a call could read an empty frame slot, so `Svc_RetryDue` never became due. |
+| `ailang-2026-12-09-391bc2bd.x` | Copy of the 391bc2bd host when it was promoted. Self-host fixed point, 6,487,340 bytes, sha256 `ed523a49e60799e242e3ec9d599637064aa569d5b259a3c843065f2a86de5259`. `FrameCmpOk` refuses a stale pointer remat. |
 | `analyzer-2026-11-16-pre-memprim.x`, `ailang_lsp-2026-11-16-pre-memprim.x` | Analyzer and LSP built from the old parser; both report RDMEM_/WRMEM_ calls as undefined. Replaced by rebuilds from the migrated source. |
 
 Restore:
 
 ```
-cp compiler-history/ailang-2026-11-21-0051-0c1b8828.x ./ailang.x   # previous host (0c1b8828)
+cp compiler-history/ailang-2026-11-21-0532729d.x ./ailang.x   # previous host (0532729d)
 ```
