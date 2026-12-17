@@ -41,7 +41,7 @@ mapfile -t FILES < <(
 )
 
 # 0 when this source must not be compiled or run.
-# Drivers talk to the GPU. Framebuffer / DRenderFB / DRenderTerm and
+# Drivers, Accel and raw PCI access talk to the GPU. Framebuffer / DRenderFB / DRenderTerm and
 # /dev/fb* /dev/input open the live display or the input devices.
 is_display_or_driver() {
   local src="$1"
@@ -53,7 +53,7 @@ is_display_or_driver() {
       ;;
   esac
   if grep -q -E \
-    'LibraryImport\.Drivers\.|LibraryImport\.Display\.Render\.Framebuffer|LibraryImport\.Display\.Render\.DRenderFB|LibraryImport\.DRenderTerm|RenderTerm_Init|SystemCall\([^)]*"/dev/fb|SystemCall\([^)]*"/dev/input' \
+    'LibraryImport\.Drivers\.|LibraryImport\.Accel\.|/sys/bus/pci|/dev/dri|/dev/mem|/dev/kfd|LibraryImport\.Display\.Render\.Framebuffer|LibraryImport\.Display\.Render\.DRenderFB|LibraryImport\.DRenderTerm|RenderTerm_Init|SystemCall\([^)]*"/dev/fb|SystemCall\([^)]*"/dev/input' \
     "$src"
   then
     return 0
