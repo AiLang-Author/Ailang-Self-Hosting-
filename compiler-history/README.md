@@ -19,11 +19,12 @@ Binaries are gitignored (`*.x`). Sources live on git tags/commits.
 | `ailang-2026-11-21-0051-0c1b8828.x` | Host retired 2026-11-21 00:51 by the 0532729d promotion. Same bytes as `ailang-2026-11-19-0c1b8828.x`. Deprecated for two miscompiles. (1) A constant-count shift of a computed value loaded the count into rcx while the linear scan kept a live value there, giving wrong results with no error. (2) A 16- or 32-bit load or store through a hoisted loop pointer fails to compile ("Variable not found"). |
 | `ailang-2026-11-21-0532729d.x` | Copy of the 0532729d host (byte-loop codegen, both fixes above), promoted 2026-11-21. Self-host fixed point, 6,450,365 bytes, sha256 `6e4f069f809f9b2bb3491bf0fb5d9f55f479417574874d60d947db9115b66daa`. Host retired 2026-12-09 by the 391bc2bd promotion. A field loaded from a hoisted pointer and compared after a call could read an empty frame slot, so `Svc_RetryDue` never became due. |
 | `ailang-2026-12-09-391bc2bd.x` | Copy of the 391bc2bd host when it was promoted. Self-host fixed point, 6,487,340 bytes, sha256 `ed523a49e60799e242e3ec9d599637064aa569d5b259a3c843065f2a86de5259`. `FrameCmpOk` refuses a stale pointer remat. Host retired 2026-12-17 by the cf417014 promotion. NumberToString leaked: it returned a pointer inside its 24-byte block, so a caller either kept the block (24 bytes per call; part of what grew the Kanso file-tree server to 2.6 GB) or corrupted the slab free list by freeing it. |
-| `ailang-2026-12-17-cf417014.x` | Copy of the cf417014 host when it was promoted. Self-host fixed point, 6,528,304 bytes, sha256 `6c71dc7b56a63a68bf019ef864f3ec2ccbf753aaadfe4f5795879e0963ac44a7`. NumberToString returns the block start. |
+| `ailang-2026-12-17-cf417014.x` | Copy of the cf417014 host when it was promoted. Self-host fixed point, 6,528,304 bytes, sha256 `6c71dc7b56a63a68bf019ef864f3ec2ccbf753aaadfe4f5795879e0963ac44a7`. NumberToString returns the block start. Host retired 2026-12-26 by the 65f0ab93 promotion. Miscompiles `p = Add(buf, start)` in a loop when `start = Add(i, 1)` comes later in the body, or when `start` or its base is written in between: the address uses the wrong value, with no error. HalCode read "HTTP 0" from a 404 this way. |
+| `ailang-2026-12-26-65f0ab93.x` | Copy of the 65f0ab93 host when it was promoted. Self-host fixed point, 6,528,304 bytes, sha256 `c262088e012e8ddbcc40e7654c591a68e40701ee3c33720e9c2b7b660067d97a`. An index definition is folded into an LEA only when it has already run. |
 | `analyzer-2026-11-16-pre-memprim.x`, `ailang_lsp-2026-11-16-pre-memprim.x` | Analyzer and LSP built from the old parser; both report RDMEM_/WRMEM_ calls as undefined. Replaced by rebuilds from the migrated source. |
 
 Restore:
 
 ```
-cp compiler-history/ailang-2026-12-09-391bc2bd.x ./ailang.x   # previous host (391bc2bd)
+cp compiler-history/ailang-2026-12-17-cf417014.x ./ailang.x   # previous host (cf417014)
 ```
