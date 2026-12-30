@@ -21,10 +21,12 @@ Binaries are gitignored (`*.x`). Sources live on git tags/commits.
 | `ailang-2026-12-09-391bc2bd.x` | Copy of the 391bc2bd host when it was promoted. Self-host fixed point, 6,487,340 bytes, sha256 `ed523a49e60799e242e3ec9d599637064aa569d5b259a3c843065f2a86de5259`. `FrameCmpOk` refuses a stale pointer remat. Host retired 2026-12-17 by the cf417014 promotion. NumberToString leaked: it returned a pointer inside its 24-byte block, so a caller either kept the block (24 bytes per call; part of what grew the Kanso file-tree server to 2.6 GB) or corrupted the slab free list by freeing it. |
 | `ailang-2026-12-17-cf417014.x` | Copy of the cf417014 host when it was promoted. Self-host fixed point, 6,528,304 bytes, sha256 `6c71dc7b56a63a68bf019ef864f3ec2ccbf753aaadfe4f5795879e0963ac44a7`. NumberToString returns the block start. Host retired 2026-12-26 by the 65f0ab93 promotion. Miscompiles `p = Add(buf, start)` in a loop when `start = Add(i, 1)` comes later in the body, or when `start` or its base is written in between: the address uses the wrong value, with no error. HalCode read "HTTP 0" from a 404 this way. |
 | `ailang-2026-12-26-65f0ab93.x` | Copy of the 65f0ab93 host when it was promoted. Self-host fixed point, 6,528,304 bytes, sha256 `c262088e012e8ddbcc40e7654c591a68e40701ee3c33720e9c2b7b660067d97a`. An index definition is folded into an LEA only when it has already run. |
+| `ailang-2026-12-28-4ebc854a.x` | Copy of the host promoted with 4ebc854a (PRs #7 and #8: hoisted counter moved, stale field reload). Self-host fixed point, 6,532,418 bytes, sha256 `d2dc9e111392da172220fd933b951bd6842b28b57b84c7f66f1b65a65d85a04a`. Host retired 2026-12-29 by the fb79f248 promotion. Two silent miscompiles in deep loops: a hoisted address whose base or target changes later in the loop kept a stale value (crash or wrong data), and a value folded into a later statement could read a register already reused. |
+| `ailang-2026-12-29-fb79f248.x` | Copy of the fb79f248 host (PR #9) when it was promoted. Self-host fixed point, 6,532,418 bytes, sha256 `e430d9861e07994f412d268bb1d288a09e3d5f973001f200092b048c4a7af5c2`. A hoist needs a base that stays put and a private target; one address per name; no fold past a register's last read. |
 | `analyzer-2026-11-16-pre-memprim.x`, `ailang_lsp-2026-11-16-pre-memprim.x` | Analyzer and LSP built from the old parser; both report RDMEM_/WRMEM_ calls as undefined. Replaced by rebuilds from the migrated source. |
 
 Restore:
 
 ```
-cp compiler-history/ailang-2026-12-17-cf417014.x ./ailang.x   # previous host (cf417014)
+cp compiler-history/ailang-2026-12-28-4ebc854a.x ./ailang.x   # previous host (4ebc854a)
 ```
